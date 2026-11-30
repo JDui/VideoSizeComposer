@@ -44,6 +44,7 @@ import {
   loadPresets,
   loadPreferences,
   normalizePreset,
+  patchPreset,
   onEncodeProgress,
   onNativeDrop,
   pickFolder,
@@ -62,7 +63,7 @@ import {
   startEncode
 } from "./tauri";
 import type { AppPreferences, EncodeJob, Hardware, MediaEdits, PlatformInfo, Preset, QueueItem, SourceColorChoice, ToolStatus } from "./types";
-import { codecLabels, OutputSettings, presetSummary } from "./OutputSettings";
+import { codecLabels, compressionError, compressionSummary, OutputSettings, presetSummary } from "./OutputSettings";
 
 const defaultPlatform: PlatformInfo = { os: "unknown", accelerators: ["auto", "cpu"] };
 const defaultToolStatus: ToolStatus = { ffmpeg: "检测中", ffprobe: "检测中", encoders: [], ok: false };
@@ -183,11 +184,19 @@ export default function App() {
   );
   const isEncoding = encodingIds.length > 0;
   const totalSourceSize = selectedItems.reduce((sum, item) => sum + item.sizeBytes, 0);
-  const totalEstimatedSize = selectedItems.reduce(
-    (sum, item) => sum + estimateOutputBytes(item, presetForItem(item, presets, activePreset)),
+  const totalEstimatedSize = selectedItems.reduce<number | null>(
+    (sum, item) => {
+      const estimate = estimateOutputBytes(item, presetForItem(item, presets, activePreset));
+      return sum === null || estimate === null ? null : sum + estimate;
+    },
     0
   );
-  const savings = totalSourceSize > 0 ? Math.max(0, Math.round((1 - totalEstimatedSize / totalSourceSize) * 100)) : 0;
+  const hasCompressionErrors = selectedItems.some((item) => {
+    const preset = presetForItem(item, presets, activePreset);
+    return preset && Boolean(compressionError(preset));
+  });
+  const totalEstimateLabel = hasCompressionErrors ? "检查压缩设置" : formatEstimatedBytes(totalEstimatedSize);
+  const savings = totalSourceSize > 0 && totalEstimatedSize !== null ? Math.max(0, Math.round((1 - totalEstimatedSize / totalSourceSize) * 100)) : 0;
   const completedCount = queue.filter((item) => item.status.includes("完成")).length;
   const failedCount = queue.filter((item) => item.status.includes("失败")).length;
   const activeDuration = activeJobIds.reduce((sum, id) => sum + editedDuration(queue.find((item) => item.id === id)), 0);
@@ -432,7 +441,7 @@ export default function App() {
 
   function updateActivePreset(patch: Partial<Preset>) {
     if (!activePreset) return;
-    const next = normalizePreset({ ...activePreset, ...patch });
+    const next = patchPreset(activePreset, patch);
     setOutputPreset(next);
     setActivePresetId("");
     setQueue((items) => items.map((item) => item.selected && item.presetId === next.id
@@ -455,8 +464,7 @@ export default function App() {
   }
 
   function createPreset() {
-    const next = normalizePreset({
-      ...(activePreset ?? {}),
+    const next = patchPreset(activePreset ?? normalizePreset({}), {
       id: crypto.randomUUID(),
       name: "新预设",
       codec: activePreset?.codec ?? "h265",
@@ -479,6 +487,11 @@ export default function App() {
     const name = presetDraft.name.trim();
     if (!name) {
       setNotice("请输入预设名称");
+      return;
+    }
+    const error = compressionError(presetDraft);
+    if (error) {
+      setNotice(error);
       return;
     }
     const normalized = normalizePreset({ ...presetDraft, name });
@@ -645,12 +658,12 @@ export default function App() {
 
   async function choosePresetLut() {
     const paths = await pickLutFiles();
-    if (paths[0]) setPresetDraft((draft) => draft ? normalizePreset({ ...draft, lutEnabled: true, lutName: paths[0] }) : draft);
+    if (paths[0]) setPresetDraft((draft) => draft ? patchPreset(draft, { lutEnabled: true, lutName: paths[0] }) : draft);
   }
 
   async function choosePresetOutputFolder() {
     const folder = await pickOutputFolder();
-    if (folder) setPresetDraft((draft) => draft ? normalizePreset({ ...draft, outputDir: folder, outputMode: "single_folder" }) : draft);
+    if (folder) setPresetDraft((draft) => draft ? patchPreset(draft, { outputDir: folder, outputMode: "single_folder" }) : draft);
   }
 
   async function chooseDefaultOutputFolder() {
@@ -702,6 +715,11 @@ export default function App() {
       .map((item) => ({ item, preset: presetForItem(item, presets, activePreset) }))
       .filter((job): job is EncodeJob => Boolean(job.preset));
     if (!jobs.length || !toolStatus.ok) return;
+    const invalidJob = jobs.find((job) => compressionError(job.preset));
+    if (invalidJob) {
+      setNotice(compressionError(invalidJob.preset));
+      return;
+    }
 
     if (preferences.autoOpenDetails) setDetailsOpen(true);
     setLastError("");
@@ -968,8 +986,8 @@ export default function App() {
           <section className={`forecast-panel ${isEncoding ? "is-encoding" : ""}`} aria-label="压缩结果预测">
             <div className="forecast-size">
               <span className="eyebrow">预计效果 · 选中 {selectedItems.length} 个文件</span>
-              <div><strong>{formatBytes(totalSourceSize)}</strong><span className="forecast-arrow">→</span><strong className="accent">{formatBytes(totalEstimatedSize)}</strong></div>
-              <small>预计减少 {savings}% · 根据当前预设估算</small>
+              <div><strong>{formatBytes(totalSourceSize)}</strong><span className="forecast-arrow">→</span><strong className="accent">{totalEstimateLabel}</strong></div>
+              <small>{hasCompressionErrors ? "请填写有效的压缩设置" : totalEstimatedSize === null ? "CRF 按画质编码，体积由画面内容决定" : `预计减少 ${savings}% · 根据当前预设估算`}</small>
             </div>
             {isEncoding && <div className="forecast-metric encode-forecast"><Clock3 size={18} /><span><strong>{remainingTimeLabel}</strong><small>根据当前编码速度估算</small></span></div>}
           </section>
@@ -1031,7 +1049,7 @@ export default function App() {
                     <label className="row-check" title="按住 Shift 可连续选择" onClick={(event) => { event.preventDefault(); event.stopPropagation(); updateItemSelection(item.id, !item.selected, event.shiftKey); }}><input type="checkbox" checked={item.selected} readOnly /><span><Check size={12} /></span><em>{index + 1}</em></label>
                     <div className="media-identity">{item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 媒体缩略图`} draggable={false} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={19} /> : item.mediaKind === "audio" ? <Zap size={19} /> : <Film size={19} />}</span>}<span className="media-copy"><strong>{item.fileName}</strong><small>{item.mediaKind === "sequence" ? `${item.sequenceFrameCount} 帧 · ${formatDuration(item.duration)}` : item.mediaKind === "audio" ? `音频 · ${formatDuration(item.duration)}` : formatDuration(item.duration)}</small>{presetName && <span className="media-preset" title={`使用预设：${presetName}`}>预设：{presetName}</span>}<button className="path-link source-path" title={item.source} onClick={(event) => { event.stopPropagation(); revealItemPath(item.source); }}>{shortPath(item.source)}</button>{item.mediaKind === "sequence" && <button className="sequence-settings-button" onClick={(event) => { event.stopPropagation(); setSequenceDraft({ ...item }); }}><SlidersHorizontal size={12} />序列设置</button>}{item.mediaKind === "audio" && <label className="row-inline-control" title="音频素材输出视频时使用的画面模式" onClick={(event) => event.stopPropagation()}><span>画面</span><select value={item.audioVisual} onChange={(event) => updateAudioVisual(item.id, event.target.value as QueueItem["audioVisual"])}><option value="timecode">时间码</option><option value="black">纯黑</option><option value="white">纯白</option></select></label>}{item.mediaKind !== "audio" && item.audioTracks === 0 && <button className="audio-attach-control" title={item.externalAudio || "添加外接音频"} onClick={(event) => { event.stopPropagation(); chooseExternalAudio(item.id); }}>{item.externalAudio ? `已添加音频 · ${shortPath(item.externalAudio)}` : "无音轨 · 添加音频"}</button>}{item.externalAudio && item.mediaKind !== "audio" && <button className="audio-clear-control" aria-label="清除外接音频" title="清除外接音频" onClick={(event) => { event.stopPropagation(); clearExternalAudio(item.id); }}><X size={11} /></button>}</span></div>
                     <div className="source-spec"><span>{item.width}×{item.height} · {item.fps}{item.mediaKind === "sequence" && item.sequencePixelAspect !== 1 ? ` · 像素 ${item.sequencePixelAspect.toFixed(2)}x` : ""}</span><span>{item.codec} · {item.mediaKind === "audio" ? "纯音频" : `${item.bitDepth || 8}-bit · 4:2:${item.chroma.slice(-1)}`} · {formatBytes(item.sizeBytes)}</span><span className="media-badges">{item.hasAlpha && <em>Alpha</em>}{item.exportAlphaMask && <em>Alpha 遮罩已启用</em>}{item.mediaKind === "audio" && <em>音频素材</em>}{item.mediaKind === "sequence" && <em>序列帧</em>}{item.hdrMode !== "sdr" && <em>{hdrLabel(item.hdrMode)}</em>}{isSuspectHdr(item) && <em className="suspect" title="源没有写色彩元数据，但宽色域 + 10-bit 提示它可能是 HLG / HDR。打开源信息确认后再按 HDR 编码。">HDR（未标注）</em>}{item.panoramaTagged && <em>自动识别</em>}{item.audioTracks > 1 && <em>{item.audioTracks} 音轨</em>}{item.subtitleTracks > 0 && <em>{item.subtitleTracks} 字幕</em>}{item.mediaKind !== "audio" && <button className={`panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={/\.insv$/i.test(item.source)} title={/\.insv$/i.test(item.source) ? "INSV 原片必须先进行全景拼接" : "点击切换全景状态"} onClick={(event) => { event.stopPropagation(); togglePanorama(item.id); }}>{item.isPanorama ? "全景视频" : "非全景视频"}</button>}</span>{item.hasAlpha && item.mediaKind !== "audio" && <label className="alpha-mask-control" title="从源 Alpha 通道生成独立黑白视频" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={item.exportAlphaMask} onChange={(event) => toggleAlphaMask(item.id, event.target.checked)} /><span>单独导出 Alpha 遮罩</span></label>}</div>
-                    <div className="output-spec"><strong>{formatBytes(predicted)}</strong><span>{itemPreset ? outputFormatLabel(itemPreset) : "未选择预设"}</span><span>{targetResolution(item, itemPreset)}</span>{mediaEditSummary(item) && <span className="item-edit-summary" title={mediaEditSummary(item)}>{mediaEditSummary(item)}</span>}</div>
+                    <div className="output-spec"><strong>{itemPreset && compressionError(itemPreset) ? "检查压缩设置" : formatEstimatedBytes(predicted)}</strong><span>{itemPreset ? outputFormatLabel(itemPreset) : "未选择预设"}</span><span>{targetResolution(item, itemPreset)}</span>{itemPreset && ["crf", "target_size"].includes(itemPreset.bitrateMode) && compressionSummary(itemPreset) && <span>{compressionSummary(itemPreset)}</span>}{mediaEditSummary(item) && <span className="item-edit-summary" title={mediaEditSummary(item)}>{mediaEditSummary(item)}</span>}</div>
                     <StatusCell item={item} outputPath={outputPath} onRevealPath={revealItemPath} />
                     <button className="row-disclosure" aria-label={`查看 ${item.fileName} 详情`} onClick={(event) => { event.stopPropagation(); openMediaInfo(item); }}><ChevronRight size={19} /></button>
                   </article>
@@ -1043,7 +1061,7 @@ export default function App() {
             {isImporting && <div className="import-loading" role="status" aria-live="polite"><LoaderCircle className="loading-spinner" size={28} /><strong>正在载入视频…</strong><span>正在读取媒体信息，请稍候</span></div>}
             <footer className="queue-footer">
               <label className="select-all" title="支持 Shift 连选、Ctrl/Cmd 多选和拖拽框选"><input type="checkbox" checked={queue.length > 0 && selectedItems.length === queue.length} onChange={(event) => setQueue((items) => items.map((item) => ({ ...item, selected: event.target.checked })))} />已选择 {selectedItems.length} / {queue.length} 个文件</label>
-              <div><span>总大小：{formatBytes(totalSourceSize)}</span><strong>预计输出：{formatBytes(totalEstimatedSize)} (-{savings}%)</strong></div>
+              <div><span>总大小：{formatBytes(totalSourceSize)}</span><strong>预计输出：{totalEstimateLabel}{totalEstimatedSize !== null && !hasCompressionErrors && savings > 0 && ` (-${savings}%)`}</strong></div>
             </footer>
           </section>
 
@@ -1068,7 +1086,7 @@ export default function App() {
           {isEncoding ? <div className="overall-progress" aria-label={`总进度 ${overallProgress}%`}>
             <span><strong>总进度 {overallProgress}%</strong><small>预计剩余 {remainingTimeLabel}</small></span>
             <span className="overall-progress-track"><span style={{ width: `${overallProgress}%` }} /></span>
-          </div> : <><span>{selectedItems.length} 个文件</span><span>{formatBytes(totalSourceSize)} → <strong>{formatBytes(totalEstimatedSize)}</strong></span></>}
+          </div> : <><span>{selectedItems.length} 个文件</span><span>{formatBytes(totalSourceSize)} → <strong>{totalEstimateLabel}</strong></span></>}
           <span className="hardware-pill"><Zap size={14} />{hardwareSummary}</span>
         </div>
         <div className="details-control" ref={detailsControlRef}>
@@ -1088,7 +1106,7 @@ export default function App() {
       {presetEditorOpen && presetDraft && <PresetEditor
         draft={presetDraft}
         platform={platform}
-        onChange={(patch) => setPresetDraft((draft) => draft ? normalizePreset({ ...draft, ...patch }) : draft)}
+        onChange={(patch) => setPresetDraft((draft) => draft ? patchPreset(draft, patch) : draft)}
         onChooseLut={choosePresetLut}
         onChooseOutput={choosePresetOutputFolder}
         onClose={() => setPresetEditorOpen(false)}
@@ -1343,7 +1361,7 @@ function presetNameForItem(item: QueueItem, presets: Preset[], fallback?: Preset
   return preset.name;
 }
 
-function estimateOutputBytes(item: QueueItem, preset?: Preset) {
+function estimateOutputBytes(item: QueueItem, preset?: Preset): number | null {
   const duration = editedDuration(item);
   if (!preset || !duration) return 0;
   const durationRatio = item.duration > 0 ? duration / item.duration : 1;
@@ -1361,18 +1379,29 @@ function estimateOutputBytes(item: QueueItem, preset?: Preset) {
     const value = Math.max(item.sizeBytes * durationRatio, duration * 100_000_000 / 8);
     return item.exportAlphaMask && item.hasAlpha ? value * 1.3 : value;
   }
+  if (compressionError(preset) || preset.bitrateMode === "crf") return null;
+  if (preset.bitrateMode === "target_size") {
+    const mainBytes = preset.targetSizeMb * 1_000_000;
+    // The target applies to the main file; a separately encoded Alpha matte needs its own budget.
+    return item.exportAlphaMask && item.hasAlpha ? mainBytes * 1.3 : mainBytes;
+  }
+  const outputAudioTracks = item.externalAudio || item.mediaKind === "audio" ? 1 : Math.max(0, item.audioTracks);
+  const audioBitrate = outputAudioTracks * 320_000;
   if (preset.bitrateMode === "source_multiplier" && item.sizeBytes > 0) {
     const videoShare = item.sizeBytes * durationRatio * preset.bitrateMultiplier;
-    const audioOverhead = item.audioTracks > 0 || item.externalAudio ? duration * 320_000 / 8 : 0;
+    const audioOverhead = duration * audioBitrate / 8;
     const value = Math.max(1_000_000, (videoShare + audioOverhead) * 1.025);
     return item.exportAlphaMask && item.hasAlpha ? value * 1.3 : value;
   }
   const videoBitrate = preset.bitrateMode === "source_multiplier" && item.bitrate > 0
     ? item.bitrate * preset.bitrateMultiplier
     : preset.targetBitrateMbps * 1_000_000;
-  const audioBitrate = item.audioTracks > 0 || item.externalAudio ? 320_000 : 0;
   const value = Math.max(1_000_000, (videoBitrate + audioBitrate) * duration / 8 * 1.025);
   return item.exportAlphaMask && item.hasAlpha ? value * 1.3 : value;
+}
+
+function formatEstimatedBytes(size: number | null) {
+  return size === null ? "由画质决定" : formatBytes(size);
 }
 
 function targetResolution(item: QueueItem, preset?: Preset) {
@@ -1522,9 +1551,10 @@ function mergeQueue(existing: QueueItem[], incoming: QueueItem[]) {
 
 function formatBytes(size: number) {
   if (!Number.isFinite(size) || size <= 0) return "0 B";
-  if (size >= 1024 ** 3) return `${(size / 1024 ** 3).toFixed(1)} GB`;
-  if (size >= 1024 ** 2) return `${Math.round(size / 1024 ** 2)} MB`;
-  return `${Math.round(size / 1024)} KB`;
+  if (size >= 1_000_000_000) return `${(size / 1_000_000_000).toFixed(1)} GB`;
+  if (size >= 1_000_000) return `${Math.round(size / 1_000_000)} MB`;
+  if (size >= 1_000) return `${Math.round(size / 1_000)} KB`;
+  return `${Math.round(size)} B`;
 }
 
 function formatDuration(seconds: number) {

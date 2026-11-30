@@ -318,6 +318,13 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .rate-control input { width: 74px; height: 29px; min-width: 0; padding: 0 5px; text-align: right; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--text); font-size: 12px; }
 .quality-range { width: 100%; margin: 0; accent-color: var(--accent); }
 .range-hints { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); }
+.crf-value { color: var(--text); font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.crf-hints { gap: 8px; line-height: 1.5; }
+.crf-hints > span { display: grid; gap: 2px; }
+.crf-hints > span:last-child { text-align: right; }
+.crf-hints strong { color: var(--text); font-size: 11px; font-weight: 550; }
+.field-error { margin: 0; color: var(--danger); font-size: 10px; line-height: 1.6; }
+.rate-control input[aria-invalid="true"] { border-color: var(--danger); }
 .encoding-details { padding: 12px 0 4px; }
 .encoding-details summary { display: flex; align-items: center; gap: 7px; min-height: 26px; margin-bottom: 8px; cursor: pointer; color: var(--muted); font-size: 11px; list-style: none; }
 .encoding-details summary::-webkit-details-marker { display: none; }

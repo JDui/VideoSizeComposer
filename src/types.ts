@@ -53,7 +53,10 @@ export interface Preset {
   customHeight: number;
   fpsMode: FpsMode;
   fpsValue: number;
-  bitrateMode: "source_multiplier" | "target_mbps";
+  bitrateMode: "crf" | "target_size" | "source_multiplier" | "target_mbps";
+  crf: number;
+  /** Target ceiling for each main video file, in decimal MB (1,000,000 bytes). */
+  targetSizeMb: number;
   bitrateMultiplier: number;
   targetBitrateMbps: number;
   hardware: Hardware;

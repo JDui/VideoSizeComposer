@@ -176,13 +176,15 @@ export async function probeSequencePaths(paths: string[], presetId: string, defa
 
 export async function startEncode(jobs: EncodeJob[], adaptive: boolean): Promise<string> {
   if (!isTauriRuntime) return `demo-session-${jobs.length}`;
-  return invoke("start_encode", { jobs, adaptive });
+  // The UI validates the active mode first. Restore defaults for any unfinished
+  // inactive-mode inputs so NaN is never serialized as null into Rust numeric fields.
+  return invoke("start_encode", { jobs: jobs.map((job) => ({ ...job, preset: normalizePreset(job.preset) })), adaptive });
 }
 
 /** Render a real frame with the same editing filters used for encoding. */
 export async function previewMediaEdit(item: QueueItem, preset: Preset, atSeconds: number, compareOriginal = false): Promise<string> {
   if (!isTauriRuntime) throw new Error("本地媒体静帧预览请在桌面版中使用。");
-  return invoke("preview_media_edit", { item, preset, atSeconds, compareOriginal });
+  return invoke("preview_media_edit", { item, preset: normalizePreset(preset), atSeconds, compareOriginal });
 }
 
 export async function setAdaptiveConcurrency(sessionId: string, enabled: boolean): Promise<void> {
@@ -228,7 +230,11 @@ export function normalizePreset(preset: Partial<Preset>): Preset {
     customHeight: preset.customHeight ?? 1080,
     fpsMode: preset.fpsMode === "preset" || preset.fpsMode === "custom" ? preset.fpsMode : "source",
     fpsValue: Number.isFinite(preset.fpsValue) && (preset.fpsValue as number) > 0 ? (preset.fpsValue as number) : 30,
-    bitrateMode: preset.bitrateMode ?? "source_multiplier",
+    bitrateMode: preset.bitrateMode === "crf" || preset.bitrateMode === "target_size" || preset.bitrateMode === "target_mbps"
+      ? preset.bitrateMode : "source_multiplier",
+    crf: Number.isInteger(preset.crf) && (preset.crf as number) >= 5 && (preset.crf as number) <= 50 ? preset.crf as number : 23,
+    targetSizeMb: Number.isFinite(preset.targetSizeMb) && (preset.targetSizeMb as number) >= 0.000001 && (preset.targetSizeMb as number) <= Number.MAX_SAFE_INTEGER / 1_000_000
+      ? preset.targetSizeMb as number : 99,
     bitrateMultiplier: preset.bitrateMultiplier ?? 0.3,
     targetBitrateMbps: preset.targetBitrateMbps ?? 20,
     hardware: preset.hardware ?? "auto",
@@ -258,6 +264,12 @@ export function normalizePreset(preset: Partial<Preset>): Preset {
     lutIntensity: preset.lutIntensity ?? 80,
     cpuFallback: preset.cpuFallback ?? true
   };
+}
+
+/** Keep unfinished compression inputs editable; validate them before save or encode. */
+export function patchPreset(preset: Preset, patch: Partial<Preset>): Preset {
+  const next = { ...preset, ...patch };
+  return { ...normalizePreset(next), crf: next.crf, targetSizeMb: next.targetSizeMb };
 }
 
 function normalizePreferences(preferences: Partial<AppPreferences>): AppPreferences {

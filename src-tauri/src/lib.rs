@@ -25,6 +25,10 @@ use insta360::{is_insv, PanoramaPreferences};
 mod media_edit;
 use media_edit::MediaEdits;
 mod sdk_setup;
+mod compression;
+use compression::TargetSizePlan;
+#[cfg(test)]
+mod compression_tests;
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "3g2", "3gp", "avi", "flv", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "mts", "mxf",
@@ -110,6 +114,13 @@ struct Preset {
     bitrate_mode: String,
     bitrate_multiplier: f64,
     target_bitrate_mbps: f64,
+    #[serde(default = "default_crf")]
+    crf: u8,
+    #[serde(default = "default_target_size_mb")]
+    target_size_mb: f64,
+    /// Per-attempt settings; never persist an automatic correction in a preset.
+    #[serde(skip)]
+    target_size_plan: Option<TargetSizePlan>,
     hardware: String,
     output_mode: String,
     output_dir: String,
@@ -327,6 +338,11 @@ enum EncodePhase {
         reserve_alpha: bool,
     },
     InsvEncode,
+    TargetSize {
+        attempt: usize,
+        reserve_alpha: bool,
+        stitched: bool,
+    },
     Alpha {
         main_output: String,
         alpha_output: String,
@@ -345,6 +361,15 @@ fn phase_progress(raw: u8, phase: &EncodePhase) -> u8 {
             reserve_alpha: false,
         } => raw as u8,
         EncodePhase::InsvEncode => (35 + raw * 64 / 100) as u8,
+        EncodePhase::TargetSize { attempt, reserve_alpha, stitched } => {
+            let index = (*attempt).min(2);
+            let starts = [0, 70, 85];
+            let spans = [70, 15, 14];
+            let within = starts[index] + raw * spans[index] / 99;
+            let start = if *stitched { 35 } else { 0 };
+            let end = if *reserve_alpha { 89 } else { 99 };
+            (start + within * (end - start) / 99) as u8
+        }
         EncodePhase::Alpha { .. } => (90 + ((raw * 9 + 99) / 100)) as u8,
     }
 }
@@ -353,13 +378,15 @@ fn phase_status(raw: u8, phase: &EncodePhase) -> String {
     let progress = phase_progress(raw, phase);
     match phase {
         EncodePhase::Main { .. } | EncodePhase::InsvEncode => format!("编码中 {progress}%"),
+        EncodePhase::TargetSize { attempt: 0, .. } => format!("目标体积编码 {progress}%"),
+        EncodePhase::TargetSize { attempt, .. } => format!("体积校正编码 {attempt}/2 · {progress}%"),
         EncodePhase::Alpha { .. } => format!("生成 Alpha 遮罩 {progress}%"),
     }
 }
 
 fn phase_output_paths(output: &Path, phase: &EncodePhase) -> (String, Option<String>) {
     match phase {
-        EncodePhase::Main { .. } | EncodePhase::InsvEncode => {
+        EncodePhase::Main { .. } | EncodePhase::InsvEncode | EncodePhase::TargetSize { .. } => {
             (output.to_string_lossy().to_string(), None)
         }
         EncodePhase::Alpha {
@@ -1209,6 +1236,17 @@ fn preflight_jobs(jobs: &[EncodeJob]) -> Result<(), String> {
 
 fn validate_preset(preset: &Preset) -> Result<(), String> {
     preset.panorama.validate()?;
+    if !matches!(preset.bitrate_mode.as_str(), "crf" | "target_size" | "source_multiplier" | "target_mbps") {
+        return Err(format!("不支持的压缩模式：{}", preset.bitrate_mode));
+    }
+    if compression_controls_apply(preset) {
+        if preset.bitrate_mode == "crf" && !(5..=50).contains(&preset.crf) {
+            return Err("CRF 必须在 5–50 之间".into());
+        }
+        if preset.bitrate_mode == "target_size" {
+            compression::target_bytes(preset.target_size_mb)?;
+        }
+    }
     if !matches!(preset.codec.as_str(), "h264" | "h265" | "av1" | "prores") {
         return Err(format!("不支持的编码格式：{}", preset.codec));
     }
@@ -1337,6 +1375,9 @@ fn validate_job(job: &EncodeJob) -> Result<(), String> {
         }
         return Ok(());
     }
+    if uses_target_size(&job.preset) {
+        target_size_plan(&job.item, &job.preset)?;
+    }
     if container == "webm" && job.preset.codec != "av1" {
         return Err(format!(
             "WebM 封装当前仅支持 AV1 输出；“{}”请改用 AV1 或选择 MP4/MOV/MKV",
@@ -1453,11 +1494,22 @@ fn estimated_output_bytes(item: &QueueItem, preset: &Preset) -> u64 {
             .max(with_margin)
             .max(64 * 1024 * 1024);
     }
-    let audio_bits = if item.audio_tracks > 0 || !item.external_audio.trim().is_empty() {
-        320_000
-    } else {
-        0
-    };
+    if uses_target_size(preset) {
+        return compression::target_bytes(preset.target_size_mb).unwrap_or(0)
+            .saturating_mul(110).saturating_div(100);
+    }
+    if preset.bitrate_mode == "crf" {
+        // CRF has no fixed output size. Reserve a conservative raster-based
+        // allowance instead of treating a stale target Mbps value as a promise.
+        let (width, height) = estimated_output_dimensions(item, preset);
+        let raster_rate = width as f64 * height as f64 * estimated_output_fps(item, preset)
+            * 0.2 * 2_f64.powf((23.0 - f64::from(preset.crf)) / 6.0);
+        let bitrate = raster_rate.max(item.bitrate as f64)
+            + f64::from(output_audio_tracks(item)) * 320_000.0;
+        return ((bitrate * duration / 8.0 * 1.15) as u64)
+            .saturating_add(64 * 1024 * 1024);
+    }
+    let audio_bits = u64::from(output_audio_tracks(item)).saturating_mul(320_000);
     let bits_per_second = target_bitrate(item, preset).saturating_add(audio_bits);
     ((bits_per_second as f64 * duration / 8.0) * 1.10) as u64
 }
@@ -1706,6 +1758,9 @@ fn preset_with_defaults(id: &str, name: &str, codec: &str, suffix: &str) -> Pres
         bitrate_mode: "source_multiplier".into(),
         bitrate_multiplier: 0.30,
         target_bitrate_mbps: 20.0,
+        crf: default_crf(),
+        target_size_mb: default_target_size_mb(),
+        target_size_plan: None,
         hardware: "auto".into(),
         output_mode: "subfolder".into(),
         output_dir: String::new(),
@@ -1736,6 +1791,14 @@ fn preset_with_defaults(id: &str, name: &str, codec: &str, suffix: &str) -> Pres
 
 fn default_short_edge() -> u32 {
     1080
+}
+
+fn default_crf() -> u8 {
+    compression::DEFAULT_CRF
+}
+
+fn default_target_size_mb() -> f64 {
+    compression::DEFAULT_TARGET_SIZE_MB
 }
 
 fn default_scale_percent() -> u32 {
@@ -2593,6 +2656,7 @@ fn encode_job(
     let output = output_guard.0.clone();
     let alpha_guard = job.item.export_alpha_mask.then(|| ReservedOutput::new(&alpha_output_base(&output)));
     let temporary_output = temporary_output_path(&output);
+    let _temporary_output_guard = TemporaryFileGuard(temporary_output.clone());
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).map_err(|error| (item_id.clone(), error.to_string()))?;
     }
@@ -2643,110 +2707,76 @@ fn encode_job(
         None
     };
     let _sequence_list_guard = sequence_list.clone().map(TemporaryFileGuard);
-    let args = build_ffmpeg_args_with_sequence(
-        encoding_item,
-        &encoding_preset,
-        &temporary_output,
-        sequence_list.as_deref(),
-    );
-    let main_phase = if stitched.is_some() {
-        EncodePhase::InsvEncode
+    if uses_target_size(&encoding_preset) {
+        encoding_preset.target_size_plan = Some(
+            target_size_plan(encoding_item, &encoding_preset)
+                .map_err(|error| (item_id.clone(), error))?
+        );
+    }
+    let attempts = if encoding_preset.target_size_plan.is_some() {
+        compression::MAX_TARGET_ATTEMPTS
     } else {
-        EncodePhase::Main {
-            reserve_alpha: job.item.export_alpha_mask,
-        }
+        1
     };
-    let _ = app.emit(
-        "encode-progress",
-        EncodeProgress {
-            item_id: item_id.clone(),
-            progress: phase_progress(0, &main_phase),
-            status: phase_status(0, &main_phase),
-            output: Some(output.to_string_lossy().to_string()),
-            ok: None,
-            message: Some(format!("ffmpeg {}", shell_join(&args))),
-            alpha_output: None,
-        },
-    );
-
-    if let Err(first_error) = run_ffmpeg(
-        app,
-        &item_id,
-        encoding_item,
-        &args,
-        &output,
-        cancel,
-        &main_phase,
-    ) {
-        if first_error == CANCELLED_ERROR {
-            let _ = fs::remove_file(&temporary_output);
+    for attempt in 0..attempts {
+        if cancel.load(Ordering::Relaxed) {
             emit_cancelled(app, item_id);
             return Ok(());
         }
-        if job.preset.cpu_fallback
-            && job.preset.hardware != "cpu"
-            && job.preset.hdr_mode != "dolby_vision"
-        {
-            let mut cpu_preset = encoding_preset.clone();
-            cpu_preset.hardware = "cpu".into();
-            let cpu_args = build_ffmpeg_args_with_sequence(
-                encoding_item,
-                &cpu_preset,
-                &temporary_output,
-                sequence_list.as_deref(),
-            );
-            let _ = app.emit(
-                "encode-progress",
-                EncodeProgress {
-                    item_id: item_id.clone(),
-                    progress: phase_progress(0, &main_phase),
-                    status: "硬件编码失败，回退 CPU".into(),
-                    output: Some(output.to_string_lossy().to_string()),
-                    ok: None,
-                    message: Some(first_error.clone()),
-                    alpha_output: None,
-                },
-            );
-            if let Err(error) = run_ffmpeg(
-                app,
-                &item_id,
-                encoding_item,
-                &cpu_args,
-                &output,
-                cancel,
-                &main_phase,
-            ) {
-                let _ = fs::remove_file(&temporary_output);
-                if error == CANCELLED_ERROR {
-                    emit_cancelled(app, item_id);
-                    return Ok(());
-                }
-                return Err((
-                    item_id.clone(),
-                    format!("{first_error}\nCPU 回退失败: {error}"),
-                ));
+        let main_phase = if encoding_preset.target_size_plan.is_some() {
+            EncodePhase::TargetSize {
+                attempt,
+                reserve_alpha: job.item.export_alpha_mask,
+                stitched: stitched.is_some(),
             }
+        } else if stitched.is_some() {
+            EncodePhase::InsvEncode
         } else {
-            let _ = fs::remove_file(&temporary_output);
-            return Err((item_id, first_error));
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_file(&temporary_output);
-        emit_cancelled(app, item_id);
-        return Ok(());
-    }
-
-    if media_edit::preserve_panorama(encoding_item, &job.preset) && is_isobmff_path(&temporary_output) {
-        if let Err(error) = inject_spherical_metadata(&temporary_output) {
-            let _ = fs::remove_file(&temporary_output);
-            return Err((item_id, format!("无法写入标准全景元数据: {error}")));
-        }
-        if let Err(error) = verify_spherical_metadata(&temporary_output) {
-            let _ = fs::remove_file(&temporary_output);
+            EncodePhase::Main { reserve_alpha: job.item.export_alpha_mask }
+        };
+        if let Err(error) = run_main_encode_attempt(
+            app, &item_id, encoding_item, &mut encoding_preset, &temporary_output,
+            &output, sequence_list.as_deref(), cancel, &main_phase,
+        ) {
+            if error == CANCELLED_ERROR {
+                emit_cancelled(app, item_id);
+                return Ok(());
+            }
             return Err((item_id, error));
         }
+        if cancel.load(Ordering::Relaxed) {
+            emit_cancelled(app, item_id);
+            return Ok(());
+        }
+        if media_edit::preserve_panorama(encoding_item, &job.preset) && is_isobmff_path(&temporary_output) {
+            inject_spherical_metadata(&temporary_output)
+                .map_err(|error| (item_id.clone(), format!("无法写入标准全景元数据: {error}")))?;
+            verify_spherical_metadata(&temporary_output)
+                .map_err(|error| (item_id.clone(), error))?;
+        }
+        if let Some(plan) = encoding_preset.target_size_plan {
+            // Verify the final muxed file, including injected panorama metadata,
+            // before publishing it. Never truncate video with FFmpeg's -fs.
+            let actual_bytes = fs::metadata(&temporary_output)
+                .map_err(|error| (item_id.clone(), format!("无法检查输出体积：{error}")))?.len();
+            if actual_bytes > plan.target_bytes {
+                if attempt + 1 == attempts {
+                    return Err((item_id, format!(
+                        "经过 {} 次编码仍超过目标体积（实际 {:.2} MB / 目标 {:.2} MB），请增大目标体积、降低分辨率或缩短片段",
+                        attempts, actual_bytes as f64 / 1_000_000.0,
+                        plan.target_bytes as f64 / 1_000_000.0,
+                    )));
+                }
+                encoding_preset.target_size_plan = Some(plan.corrected(actual_bytes)
+                    .map_err(|error| (item_id.clone(), error))?);
+                continue;
+            }
+        }
+        break;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        emit_cancelled(app, item_id);
+        return Ok(());
     }
 
     let mut timestamp_error = if job.preset.keep_times {
@@ -2846,14 +2876,74 @@ fn encode_job(
             },
             output: Some(output.to_string_lossy().to_string()),
             ok: Some(true),
-            message: job
-                .preset
-                .keep_times
-                .then(|| "输出完成；创建日期和修改时间已恢复为源视频时间".into()),
+            message: if let Some(plan) = encoding_preset.target_size_plan {
+                let actual = fs::metadata(&output).map(|metadata| metadata.len()).unwrap_or(0);
+                Some(format!(
+                    "目标 {:.2} MB，实际 {:.2} MB；自动画质 {}，视频码率上限 {:.3} Mbps{}",
+                    plan.target_bytes as f64 / 1_000_000.0, actual as f64 / 1_000_000.0,
+                    plan.crf, plan.video_bitrate as f64 / 1_000_000.0,
+                    if job.preset.keep_times { "；已保留原始时间" } else { "" },
+                ))
+            } else {
+                job.preset.keep_times.then(|| "输出完成；创建日期和修改时间已恢复为源视频时间".into())
+            },
             alpha_output: alpha_output.map(|path| path.to_string_lossy().to_string()),
         },
     );
     Ok(())
+}
+
+fn run_main_encode_attempt(
+    app: &tauri::AppHandle,
+    item_id: &str,
+    item: &QueueItem,
+    preset: &mut Preset,
+    temporary_output: &Path,
+    output: &Path,
+    sequence_list: Option<&Path>,
+    cancel: &Arc<AtomicBool>,
+    phase: &EncodePhase,
+) -> Result<(), String> {
+    let mut first_error: Option<String> = None;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_ERROR.into());
+        }
+        let args = build_ffmpeg_args_with_sequence(item, preset, temporary_output, sequence_list);
+        let encoder = video_encoder(item, preset);
+        let quality_label = if encoder.ends_with("_nvenc") { "CQ" } else { "CRF" };
+        let plan_message = preset.target_size_plan.map(|plan| format!(
+            "目标 {:.2} MB；自动 {} {}；视频上限 {:.3} Mbps；每条音轨 {} kbps\n",
+            plan.target_bytes as f64 / 1_000_000.0, quality_label, plan.crf,
+            plan.video_bitrate as f64 / 1_000_000.0, plan.audio_bitrate / 1_000,
+        )).unwrap_or_default();
+        let _ = app.emit("encode-progress", EncodeProgress {
+            item_id: item_id.into(),
+            progress: phase_progress(0, phase),
+            status: if first_error.is_some() { "正在切换 CPU 编码".into() } else { phase_status(0, phase) },
+            output: Some(output.to_string_lossy().to_string()),
+            ok: None,
+            message: Some(format!("{}{}ffmpeg {}",
+                first_error.as_ref().map(|error| format!("{error}\n")).unwrap_or_default(),
+                plan_message, shell_join(&args))),
+            alpha_output: None,
+        });
+        match run_ffmpeg(app, item_id, item, &args, output, cancel, phase) {
+            Ok(()) => return Ok(()),
+            Err(error) if error == CANCELLED_ERROR => return Err(error),
+            Err(error) if first_error.is_none() && preset.cpu_fallback
+                && preset.hdr_mode != "dolby_vision"
+                && (encoder.ends_with("_nvenc") || encoder.ends_with("_videotoolbox")) => {
+                first_error = Some(error);
+                // Subsequent size-correction passes stay on the working CPU
+                // encoder and rebuild quality flags for that encoder.
+                preset.hardware = "cpu".into();
+            }
+            Err(error) => return Err(first_error
+                .map(|first| format!("{first}\nCPU 回退失败: {error}"))
+                .unwrap_or(error)),
+        }
+    }
 }
 
 fn run_ffmpeg(
@@ -3295,7 +3385,7 @@ fn build_ffmpeg_args_with_sequence(
                 "yuv422p10le".into(),
             ]);
         } else {
-            args.extend(["-b:v".into(), target_bitrate(item, preset).to_string()]);
+            append_video_rate_control(&mut args, item, preset, &encoder, false);
             args.extend(["-pix_fmt".into(), pixel_format(item, preset)]);
         }
 
@@ -3330,7 +3420,7 @@ fn build_ffmpeg_args_with_sequence(
         "-c:a".into(),
         audio_codec.into(),
         "-b:a".into(),
-        "320k".into(),
+        output_audio_bitrate(item, preset).to_string(),
     ]);
     if media_edit::preserve_panorama(item, preset) {
         args.extend([
@@ -3482,9 +3572,8 @@ fn build_ffmpeg_args_with_audio(
             "yuv422p10le".into(),
         ]);
     } else {
+        append_video_rate_control(&mut args, item, preset, &encoder, false);
         args.extend([
-            "-b:v".into(),
-            target_bitrate(item, preset).to_string(),
             "-pix_fmt".into(),
             if item.media_kind == "audio" {
                 "yuv420p".into()
@@ -3511,7 +3600,7 @@ fn build_ffmpeg_args_with_audio(
         "-c:a".into(),
         audio_codec.into(),
         "-b:a".into(),
-        "320k".into(),
+        output_audio_bitrate(item, preset).to_string(),
         "-af".into(),
         "apad".into(),
         "-t".into(),
@@ -3612,16 +3701,8 @@ fn build_alpha_ffmpeg_args_with_sequence(
             "yuv422p10le".into(),
         ]);
     } else {
-        args.extend([
-            "-b:v".into(),
-            (target_bitrate(item, preset)
-                .saturating_mul(30)
-                .saturating_div(100))
-            .max(100_000)
-            .to_string(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-        ]);
+        append_video_rate_control(&mut args, item, preset, &encoder, true);
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
     }
     match encoder.as_str() {
         "libx265" | "libx264" => args.extend(["-preset".into(), "medium".into()]),
@@ -4003,6 +4084,9 @@ fn video_encoder(item: &QueueItem, preset: &Preset) -> String {
     if matches!(preset.hdr_mode.as_str(), "hlg" | "hdr10")
         || matches!(resolved_chroma(item, preset), "422" | "444")
         || (preset.codec == "h264" && resolved_bit_depth(item, preset) == 10)
+        // VideoToolbox's quality scale is not CRF. Use the software encoder
+        // for these modes rather than silently passing an ignored -crf flag.
+        || (cfg!(target_os = "macos") && matches!(preset.bitrate_mode.as_str(), "crf" | "target_size"))
     {
         return match preset.codec.as_str() {
             "h265" => "libx265",
@@ -4060,8 +4144,73 @@ fn filter_available(name: &str) -> bool {
         .contains(name)
 }
 
+fn compression_controls_apply(preset: &Preset) -> bool {
+    preset.codec != "prores" && preset.hdr_mode != "dolby_vision"
+        && !matches!(preset.output_container.as_str(), "m4a" | "wav" | "mp3")
+}
+
+fn uses_target_size(preset: &Preset) -> bool {
+    preset.bitrate_mode == "target_size" && compression_controls_apply(preset)
+}
+
+fn output_audio_tracks(item: &QueueItem) -> u32 {
+    if !item.external_audio.trim().is_empty() || item.media_kind == "audio" {
+        1
+    } else {
+        item.audio_tracks
+    }
+}
+
+fn target_size_plan(item: &QueueItem, preset: &Preset) -> Result<TargetSizePlan, String> {
+    if let Some(plan) = preset.target_size_plan {
+        return Ok(plan);
+    }
+    let (width, height) = if item.media_kind == "audio" {
+        (1920, 1080)
+    } else {
+        estimated_output_dimensions(item, preset)
+    };
+    compression::target_plan(
+        preset.target_size_mb, media_edit::duration(item), output_audio_tracks(item),
+        width, height, estimated_output_fps(item, preset), &preset.codec,
+    )
+}
+
+fn output_audio_bitrate(item: &QueueItem, preset: &Preset) -> u64 {
+    if uses_target_size(preset) {
+        target_size_plan(item, preset).map(|plan| plan.audio_bitrate).unwrap_or(320_000).max(64_000)
+    } else {
+        320_000
+    }
+}
+
+fn append_video_rate_control(
+    args: &mut Vec<String>, item: &QueueItem, preset: &Preset, encoder: &str, alpha: bool,
+) {
+    if preset.bitrate_mode == "crf" {
+        args.extend(compression::quality_args(encoder, preset.crf, None));
+    } else if uses_target_size(preset) {
+        // validate_job rejects impossible budgets before a command can run.
+        if let Ok(plan) = target_size_plan(item, preset) {
+            let cap = if alpha {
+                plan.video_bitrate.saturating_mul(30).saturating_div(100)
+                    .max(compression::MIN_VIDEO_BITRATE)
+            } else {
+                plan.video_bitrate
+            };
+            args.extend(compression::quality_args(encoder, plan.crf, Some(cap)));
+        }
+    } else {
+        let bitrate = target_bitrate(item, preset);
+        let bitrate = if alpha { bitrate.saturating_mul(30).saturating_div(100).max(100_000) } else { bitrate };
+        args.extend(["-b:v".into(), bitrate.to_string()]);
+    }
+}
+
 fn target_bitrate(item: &QueueItem, preset: &Preset) -> u64 {
-    if preset.bitrate_mode == "source_multiplier" && item.bitrate > 0 {
+    if uses_target_size(preset) {
+        target_size_plan(item, preset).map(|plan| plan.video_bitrate).unwrap_or(0)
+    } else if preset.bitrate_mode == "source_multiplier" && item.bitrate > 0 {
         ((item.bitrate as f64) * preset.bitrate_multiplier).max(1.0) as u64
     } else {
         (preset.target_bitrate_mbps * 1_000_000.0).max(1.0) as u64

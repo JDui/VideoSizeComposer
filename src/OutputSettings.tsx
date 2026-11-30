@@ -10,6 +10,22 @@ const tabs = [{ id: "common", label: "常用" }, { id: "color", label: "色彩" 
 type SettingsTab = typeof tabs[number]["id"];
 const commonFpsOptions = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60];
 
+export function compressionError(preset: Preset): string {
+  if (["m4a", "wav", "mp3"].includes(preset.outputContainer) || preset.codec === "prores" || preset.hdrMode === "dolby_vision") return "";
+  if (preset.bitrateMode === "crf" && (!Number.isInteger(preset.crf) || preset.crf < 5 || preset.crf > 50)) return "CRF 请输入 5 至 50 之间的整数。";
+  if (preset.bitrateMode === "target_size" && (!Number.isFinite(preset.targetSizeMb) || preset.targetSizeMb < 0.000001 || preset.targetSizeMb > Number.MAX_SAFE_INTEGER / 1_000_000)) return "请输入大于 0 的有效目标体积（MB）。";
+  return "";
+}
+
+export function compressionSummary(preset: Preset): string {
+  if (["m4a", "wav", "mp3"].includes(preset.outputContainer) || preset.codec === "prores") return "";
+  if (preset.hdrMode === "dolby_vision") return "保留源流";
+  if (compressionError(preset)) return "检查压缩设置";
+  if (preset.bitrateMode === "crf") return `CRF ${preset.crf}`;
+  if (preset.bitrateMode === "target_size") return `目标 ${preset.targetSizeMb} MB`;
+  return preset.bitrateMode === "target_mbps" ? `${preset.targetBitrateMbps} Mbps` : `源码率 ${Number((preset.bitrateMultiplier * 100).toFixed(2))}%`;
+}
+
 export function presetSummary(preset: Preset) {
   if (preset.outputContainer === "mp3") return "MP3 · 320 kbps · 仅音频";
   if (preset.outputContainer === "m4a") return "M4A · AAC 320 kbps · 仅音频";
@@ -18,7 +34,7 @@ export function presetSummary(preset: Preset) {
     : preset.resolutionMode === "short_edge" ? `短边 ${preset.shortEdge}p`
     : preset.resolutionMode === "custom" ? `${preset.customWidth}×${preset.customHeight}` : `${preset.scalePercent}% 尺寸`;
   const color = preset.hdrMode === "source" ? "跟随源色彩" : preset.hdrMode === "dolby_vision" ? "Dolby Vision" : preset.hdrMode.toUpperCase();
-  return `${size} · ${color}`;
+  return [size, color, compressionSummary(preset)].filter(Boolean).join(" · ");
 }
 
 export function OutputSettings({ preset, platform, onChange, onChooseLut, onChooseOutput }: {
@@ -32,6 +48,9 @@ export function OutputSettings({ preset, platform, onChange, onChooseLut, onChoo
   const uid = useId();
   const audioOnly = ["m4a", "wav", "mp3"].includes(preset.outputContainer);
   const streamCopy = preset.hdrMode === "dolby_vision";
+  const crfMode = preset.bitrateMode === "crf";
+  const targetSizeMode = preset.bitrateMode === "target_size";
+  const error = compressionError(preset);
   const targetRate = preset.bitrateMode === "target_mbps";
   const rate = targetRate ? preset.targetBitrateMbps : Number((preset.bitrateMultiplier * 100).toFixed(2));
   const updateRate = (value: number) => onChange(targetRate ? { targetBitrateMbps: value } : { bitrateMultiplier: value / 100 });
@@ -84,10 +103,24 @@ export function OutputSettings({ preset, platform, onChange, onChooseLut, onChoo
         {streamCopy ? <div className="source-color-note"><ShieldCheck size={15} />杜比视界直接复制源视频流，保留 RPU；尺寸、帧率与码率保持源文件。</div>
           : preset.codec === "prores" ? <div className="source-color-note"><ShieldCheck size={15} />ProRes 422 LT 使用固定编码档位，适合后期编辑。</div>
           : <section className="output-group"><h3>压缩画质</h3>
-            <Field label="码率模式"><select value={preset.bitrateMode} onChange={(event) => onChange({ bitrateMode: event.target.value as Preset["bitrateMode"] })}><option value="source_multiplier">智能压缩 · 按源码率比例</option><option value="target_mbps">指定目标码率</option></select></Field>
-            <div className="rate-control"><span>{targetRate ? "目标码率" : "源码率比例"}</span><label><input aria-label={targetRate ? "目标码率 Mbps" : "源码率比例 %"} type="number" min={targetRate ? .1 : 1} max={targetRate ? undefined : 95} step={.1} value={rate} onChange={(event) => updateRate(Number(event.target.value))} /><span>{targetRate ? "Mbps" : "%"}</span></label></div>
-            <input className="quality-range" aria-label="调整压缩码率" type="range" min={targetRate ? .1 : 1} max={targetRate ? 150 : 95} step={targetRate ? .1 : 1} value={Math.min(targetRate ? 150 : 95, Math.max(targetRate ? .1 : 1, rate))} onChange={(event) => updateRate(Number(event.target.value))} />
-            <div className="range-hints"><span>体积更小</span><span>画质更高</span></div>
+            <Field label="压缩模式"><select aria-label="压缩模式" value={preset.bitrateMode} onChange={(event) => onChange({ bitrateMode: event.target.value as Preset["bitrateMode"] })}><option value="crf">CRF 模式 · 指定画质</option><option value="target_size">目标体积 · 自动计算</option><option value="source_multiplier">智能压缩 · 按源码率比例</option><option value="target_mbps">指定目标码率</option></select></Field>
+            {crfMode ? <>
+              <div className="rate-control"><label htmlFor={`${uid}-crf`}>当前 CRF</label><output className="crf-value" htmlFor={`${uid}-crf`}>{preset.crf}</output></div>
+              <input id={`${uid}-crf`} className="quality-range" aria-label="CRF 画质" aria-describedby={`${uid}-crf-hints ${uid}-crf-note`} aria-valuetext={`CRF ${preset.crf}，数值越小画质越高、文件越大`} dir="rtl" type="range" min={5} max={50} step={1} value={preset.crf} onChange={(event) => onChange({ crf: Number(event.target.value) })} />
+              <div id={`${uid}-crf-hints`} className="range-hints crf-hints"><span><strong>50</strong>文件更小、更模糊</span><span><strong>5</strong>更清晰、文件更大</span></div>
+              <small id={`${uid}-crf-note`} className="field-note">默认 CRF 23。按画质编码，文件体积随画面内容变化。</small>
+            </> : targetSizeMode ? <>
+              <div className="rate-control"><label htmlFor={`${uid}-target-size`}>目标文件体积</label><label><input id={`${uid}-target-size`} aria-label="目标文件体积 MB" aria-describedby={`${uid}-target-size-note${error ? ` ${uid}-compression-error` : ""}`} aria-invalid={Boolean(error)} type="number" inputMode="decimal" min={0.000001} step="any" value={Number.isFinite(preset.targetSizeMb) ? preset.targetSizeMb : ""} onChange={(event) => onChange({ targetSizeMb: event.target.value === "" ? NaN : Number(event.target.value) })} /><span>MB</span></label></div>
+              <small id={`${uid}-target-size-note`} className="field-note">默认 99 MB，每个主视频分别计算。自动计算画质与码率；实际输出不超过目标，简单画面可能更小。</small>
+              <small className="field-note">1 MB = 1,000,000 字节，包含音频和封装。Alpha 遮罩另存为独立文件。</small>
+            </> : <>
+              <div className="rate-control"><span>{targetRate ? "目标码率" : "源码率比例"}</span><label><input aria-label={targetRate ? "目标码率 Mbps" : "源码率比例 %"} type="number" min={targetRate ? .1 : 1} max={targetRate ? undefined : 95} step={.1} value={rate} onChange={(event) => updateRate(Number(event.target.value))} /><span>{targetRate ? "Mbps" : "%"}</span></label></div>
+              <input className="quality-range" aria-label="调整压缩码率" type="range" min={targetRate ? .1 : 1} max={targetRate ? 150 : 95} step={targetRate ? .1 : 1} value={Math.min(targetRate ? 150 : 95, Math.max(targetRate ? .1 : 1, rate))} onChange={(event) => updateRate(Number(event.target.value))} />
+              <div className="range-hints"><span>体积更小</span><span>画质更高</span></div>
+            </>}
+            {error && <small id={`${uid}-compression-error`} className="field-error" role="alert">{error}</small>}
+            {(crfMode || targetSizeMode) && platform.os === "macos" && preset.hardware !== "cpu" && <small className="field-note">此模式使用 CPU 编码，确保画质参数生效。</small>}
+            {crfMode && platform.os === "windows" && preset.hardware !== "cpu" && <small className="field-note">CUDA 使用对应的 CQ 画质控制，数值效果与 CPU 编码可能不同。</small>}
           </section>}
         <details className="encoding-details"><summary><span>编码加速</span><small>{preset.hardware === "auto" ? "自动选择" : preset.hardware.toUpperCase()}</small><ChevronDown size={14} /></summary>
           <Field label="硬件"><select value={preset.hardware} onChange={(event) => onChange({ hardware: event.target.value as Hardware })}>{platform.accelerators.map((hardware) => <option key={hardware} value={hardware}>{hardware === "auto" ? "自动选择" : hardware.toUpperCase()}</option>)}</select></Field>
