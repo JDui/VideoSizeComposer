@@ -1,8 +1,8 @@
 {
   "name": "videosize-composer",
   "private": true,
-  "version": "2026.12.5",
-  "displayVersion": "2026v12-05",
+  "version": "2026.12.6",
+  "displayVersion": "2026v12-06",
   "type": "module",
   "scripts": {
     "dev": "vite",
