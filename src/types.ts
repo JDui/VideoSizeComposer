@@ -107,6 +107,8 @@ export interface QueueItem {
   width: number;
   height: number;
   fps: string;
+  /** Exact source frame rate reported by ffprobe, for example 24000/1001. */
+  frameRate?: string;
   bitrate: number;
   duration: number;
   sizeBytes: number;

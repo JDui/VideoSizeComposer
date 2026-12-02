@@ -188,9 +188,10 @@ pub(super) async fn preview_media_edit(
     preset: Preset,
     at_seconds: f64,
     compare_original: bool,
+    before_seconds: Option<f64>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        render_preview(item, preset, at_seconds, compare_original)
+        render_preview(item, preset, at_seconds, compare_original, before_seconds)
     })
     .await
     .map_err(|e| format!("预览任务失败：{e}"))?
@@ -201,6 +202,7 @@ fn render_preview(
     preset: Preset,
     at_seconds: f64,
     compare_original: bool,
+    before_seconds: Option<f64>,
 ) -> Result<String, String> {
     if item.media_kind == "audio" {
         return Err("音频没有可预览的源画面，可编辑截取时间后导出".into());
@@ -208,7 +210,11 @@ fn render_preview(
     if is_insv(Path::new(&item.source)) {
         return Err("INSV 需先使用官方 SDK 或 Studio 拼接为全景视频后预览编辑".into());
     }
-    if !at_seconds.is_finite() || at_seconds < 0.0 || at_seconds >= item.duration {
+    if !at_seconds.is_finite()
+        || at_seconds < 0.0
+        || at_seconds >= item.duration
+        || before_seconds.is_some_and(|end| !end.is_finite() || end <= 0.0 || end > item.duration)
+    {
         return Err("预览时间需位于源媒体时长内".into());
     }
     let mut preset = effective_preset(&item, &preset);
@@ -227,27 +233,18 @@ fn render_preview(
             }
         }
     }
-    // Preview decoding does not use the selected output encoder or container.
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-threads", "2"]
-        .iter()
-        .map(|s| (*s).into())
-        .collect();
-    if item.media_kind == "sequence" {
+    let input = if item.media_kind == "sequence" {
         hydrate_sequence_frames(&mut item)?;
-        let frame = (at_seconds * item.sequence_fps).floor() as usize;
-        let path = item
-            .sequence_frames
+        let frame = match before_seconds {
+            Some(end) => ((end * item.sequence_fps).ceil() as usize).saturating_sub(1),
+            None => (at_seconds * item.sequence_fps).floor() as usize,
+        };
+        item.sequence_frames
             .get(frame.min(item.sequence_frames.len().saturating_sub(1)))
-            .ok_or("序列没有可预览的帧")?;
-        args.extend(["-i".into(), path.clone()]);
+            .ok_or("序列没有可预览的帧")?
     } else {
-        args.extend([
-            "-ss".into(),
-            format!("{at_seconds:.6}"),
-            "-i".into(),
-            item.source.clone(),
-        ]);
-    }
+        &item.source
+    };
     let mut filters = Vec::new();
     if let Some(filter) = video_filter(&item, &preset) {
         filters.push(filter);
@@ -282,41 +279,71 @@ fn render_preview(
         }
     }
     filters.push("scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuvj420p".into());
-    args.extend([
-        "-map".into(),
-        "0:v:0".into(),
-        "-an".into(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        filters.join(","),
-        "-filter_threads".into(),
-        "1".into(),
-        "-threads".into(),
-        "2".into(),
-        "-f".into(),
-        "image2pipe".into(),
-        "-c:v".into(),
-        "mjpeg".into(),
-        "pipe:1".into(),
-    ]);
-    let result = command_with_hidden_window(resolve_tool("ffmpeg"))
-        .args(args)
-        .output()
-        .map_err(|e| format!("无法启动预览：{e}"))?;
-    if !result.status.success() || result.stdout.is_empty() {
-        return Err(format!(
-            "预览失败：{}",
-            String::from_utf8_lossy(&result.stderr)
-                .chars()
-                .take(1200)
-                .collect::<String>()
-        ));
+    let image_filters = filters.join(",");
+    let mut before = before_seconds;
+    loop {
+        let mut ffmpeg = command_with_hidden_window(resolve_tool("ffmpeg"));
+        ffmpeg.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+        let mut filter = image_filters.clone();
+        if item.media_kind != "sequence" {
+            if let Some(end) = before {
+                // Keep keyframe preroll across VFR gaps. FFmpeg rebases timestamps to the seek.
+                let seek = (end.floor() - 1.0).max(0.0);
+                ffmpeg.args(["-ss", &format!("{seek:.6}"), "-noaccurate_seek"]);
+                // The retained frames are all stamped zero. Only a clone of the last frame
+                // has a positive timestamp, so geometry and LUT run once with constant buffering.
+                filter = format!(
+                    "settb=AVTB,trim=end={:.6},setpts=0,tpad=stop=2:stop_mode=clone,select='gt(pts,0)',{image_filters}",
+                    end - seek
+                );
+            } else {
+                ffmpeg.args(["-ss", &format!("{at_seconds:.6}")]);
+            }
+        }
+        let result = ffmpeg
+            .arg("-i")
+            .arg(input)
+            .args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-frames:v",
+                "1",
+                "-vf",
+                &filter,
+                "-filter_threads",
+                "1",
+                "-threads",
+                "2",
+                "-f",
+                "image2pipe",
+                "-c:v",
+                "mjpeg",
+                "pipe:1",
+            ])
+            .output()
+            .map_err(|e| format!("无法启动预览：{e}"))?;
+        if !result.status.success() {
+            return Err(format!(
+                "预览失败：{}",
+                String::from_utf8_lossy(&result.stderr)
+                    .chars()
+                    .take(1200)
+                    .collect::<String>()
+            ));
+        }
+        if !result.stdout.is_empty() {
+            return Ok(format!(
+                "data:image/jpeg;base64,{}",
+                BASE64_STANDARD.encode(result.stdout)
+            ));
+        }
+        if before.is_some() || item.media_kind == "sequence" || at_seconds == 0.0 {
+            return Err("所选时间范围没有可预览的视频帧".into());
+        }
+        // A forward seek inside the final displayed frame can hit EOF.
+        before = Some(at_seconds);
     }
-    Ok(format!(
-        "data:image/jpeg;base64,{}",
-        BASE64_STANDARD.encode(result.stdout)
-    ))
 }
 
 #[cfg(test)]
@@ -477,8 +504,8 @@ mod tests {
         })
         .is_ok());
         assert!(preserve_panorama(&item, &preset));
-        let original = render_preview(item.clone(), preset.clone(), 0.5, true).unwrap();
-        let graded = render_preview(item.clone(), preset.clone(), 0.5, false).unwrap();
+        let original = render_preview(item.clone(), preset.clone(), 0.5, true, None).unwrap();
+        let graded = render_preview(item.clone(), preset.clone(), 0.5, false, None).unwrap();
         assert_ne!(original, graded, "panorama LUT preview must remain active");
         assert!(graded.starts_with("data:image/jpeg;base64,"));
         assert!(!video_filter(&item, &preset).unwrap().contains("crop="));
@@ -541,7 +568,9 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=s=320x240:r=12",
+                "color=red:s=320x240:r=12,drawbox=color=blue:t=fill:enable='between(n,6,17)'",
+                "-itsoffset",
+                "0.25",
                 "-f",
                 "lavfi",
                 "-i",
@@ -550,6 +579,12 @@ mod tests {
                 "2",
                 "-c:v",
                 "libx264",
+                "-g",
+                "120",
+                "-sc_threshold",
+                "0",
+                "-output_ts_offset",
+                "3",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -602,8 +637,40 @@ mod tests {
             .parse()
             .unwrap();
         assert!((actual_duration - 1.0).abs() < 0.15);
-        let original = render_preview(item.clone(), preset.clone(), 0.75, true).unwrap();
-        let edited = render_preview(item.clone(), preset.clone(), 0.75, false).unwrap();
+        let video_duration: f64 = stream["duration"].as_str().unwrap().parse().unwrap();
+        assert!((video_duration - 1.0).abs() < 0.001);
+        // Only the twelve selected frames are blue. Their preceding keyframe is red.
+        let pixels = command_with_hidden_window(resolve_tool("ffmpeg"))
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args([
+                "-an",
+                "-vf",
+                "crop=2:2,scale=1:1",
+                "-pix_fmt",
+                "rgb24",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            pixels.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pixels.stderr)
+        );
+        assert_eq!(pixels.stdout.len(), 12 * 3);
+        for (frame, rgb) in pixels.stdout.chunks_exact(3).enumerate() {
+            assert!(
+                rgb[2] > 180 && rgb[0] < 70 && rgb[1] < 70,
+                "frame {frame}: {rgb:?}"
+            );
+        }
+        let original = render_preview(item.clone(), preset.clone(), 0.75, true, None).unwrap();
+        let edited = render_preview(item.clone(), preset.clone(), 0.75, false, None).unwrap();
         assert!(BASE64_STANDARD
             .decode(edited.trim_start_matches("data:image/jpeg;base64,"))
             .unwrap()
@@ -619,7 +686,7 @@ mod tests {
         edits.lut_enabled = Some(true);
         edits.lut_name = lut.to_string_lossy().into();
         edits.lut_intensity = 50;
-        let graded = render_preview(item.clone(), preset.clone(), 0.75, false).unwrap();
+        let graded = render_preview(item.clone(), preset.clone(), 0.75, false, None).unwrap();
         assert_ne!(graded, edited);
         let graded_output = dir.0.join("graded.mp4");
         encode(build_ffmpeg_args(&item, &preset, &graded_output));
@@ -650,6 +717,29 @@ mod tests {
         assert!(validate_job(&EncodeJob { item, preset })
             .unwrap_err()
             .contains("没有音轨"));
+    }
+
+    #[test]
+    fn exclusive_preview_uses_actual_vfr_timestamps() {
+        let dir = TestDirectory::new();
+        let source = dir.0.join("ntsc-vfr.mp4");
+        encode([
+            "-y", "-f", "lavfi", "-i",
+            "color=red:s=80x60:r=30000/1001:d=4.1,drawbox=color=blue:t=fill:enable='eq(n,2)',select='eq(n,0)+eq(n,2)+eq(n,120)+eq(n,121)'",
+            "-fps_mode", "vfr", "-c:v", "libx264", "-x264-params", "bframes=2:b-adapt=0:scenecut=0",
+            "-output_ts_offset", "3",
+        ].into_iter().map(str::to_string).chain([source.to_string_lossy().into_owned()]).collect());
+        let item = probe_video(&source, "edit").unwrap();
+        let preset = preset_with_defaults("edit", "Edit", "h264", "_edit");
+        let frame =
+            |at, before| render_preview(item.clone(), preset.clone(), at, false, before).unwrap();
+        let red = frame(0.0, None);
+        let blue = frame(0.05, None);
+        assert_ne!(red, blue);
+        // The blue frame at 0.066733s lasts until the red frame at exactly 4.004s.
+        assert_eq!(frame(3.99, Some(4.004)), blue);
+        assert_eq!(frame(3.99, Some(4.005)), red);
+        assert_eq!(frame(item.duration - 0.001, None), red);
     }
 
     #[test]
@@ -764,7 +854,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|s| s["codec_type"] == "audio"));
-        let preview = render_preview(item, preset, 1.0, false).unwrap();
+        let preview = render_preview(item, preset, 1.0, false, None).unwrap();
         assert!(preview.starts_with("data:image/jpeg;base64,"));
     }
 }

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import packageMetadata from "../package.json";
 import appIcon from "../assets/app-icon.png";
 import { applyTheme } from "./theme";
 import { ThemeSettings } from "./ThemeSettings";
+import { useImportRows } from "./useImportRows";
 import { Insta360Settings } from "./Insta360Settings";
 import { MediaEditor, mediaEditSummary, constrainMediaEdits, isPanoramaMedia } from "./MediaEditor";
 import {
@@ -54,8 +55,11 @@ import {
   pickSequenceFolder,
   pickSequenceFrame,
   pickVideoFiles,
+  prepareMediaImport,
+  probeMediaFile,
   probePaths,
   probeSequencePaths,
+  scheduleMediaThumbnail,
   revealPath,
   savePreset,
   savePreferences,
@@ -122,6 +126,7 @@ export default function App() {
   const [activePresetId, setActivePresetId] = useState("");
   const [outputPreset, setOutputPreset] = useState<Preset>();
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const { rows, beginImportRows, dropImportRows, endImportRows, pendingSelection, pendingPresetIds, changeSelection } = useImportRows(queue, setQueue);
   const [filter, setFilter] = useState("");
   const [presetFilter, setPresetFilter] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -135,11 +140,39 @@ export default function App() {
   const [sdkSetupBusy, setSdkSetupBusy] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const addMenuRef = useRef<HTMLDivElement>(null);
+  const addMenuOpener = useRef<HTMLButtonElement | null>(null);
+  const [settingsMessage, setSettingsMessage] = useState("");
   const [sequenceImportOpen, setSequenceImportOpen] = useState(false);
   const [sequenceDraft, setSequenceDraft] = useState<QueueItem>();
   const [contextMenu, setContextMenu] = useState<ContextMenuState>();
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuOpener = useRef<HTMLElement | null>(null);
   const [preferences, setPreferences] = useState<AppPreferences>(defaultPreferences);
   const [preferencesDraft, setPreferencesDraft] = useState<AppPreferences>(defaultPreferences);
+  useEffect(() => {
+    if (!addMenuOpen) return;
+    addMenuRef.current?.querySelector<HTMLButtonElement>(".add-media-menu button")?.focus();
+    const dismissOutside = (event: Event) => {
+      if (event.target !== addMenuOpener.current && !addMenuRef.current?.contains(event.target as Node)) setAddMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+    };
+  }, [addMenuOpen]);
+
+  function toggleAddMenu(event: React.MouseEvent<HTMLButtonElement>) {
+    addMenuOpener.current = event.currentTarget;
+    setAddMenuOpen((open) => !open);
+  }
+
+  function closeAddMenu() {
+    setAddMenuOpen(false);
+    addMenuOpener.current?.focus({ preventScroll: true });
+  }
   useEffect(() => {
     applyTheme(settingsOpen ? preferencesDraft.theme : preferences.theme);
   }, [settingsOpen, preferencesDraft.theme, preferences.theme]);
@@ -149,6 +182,7 @@ export default function App() {
   const adaptiveUpdateRef = useRef<Promise<void>>(Promise.resolve());
   const [encodingIds, setEncodingIds] = useState<string[]>([]);
   const [isImporting, setIsImporting] = useState(false);
+  const [importDescription, setImportDescription] = useState("");
   const [activeSessionId, setActiveSessionId] = useState("");
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
   const [encodeStartedAt, setEncodeStartedAt] = useState<number | null>(null);
@@ -159,11 +193,14 @@ export default function App() {
   const [log, setLog] = useState<string[]>(["FFmpeg 环境检测中…", "等待添加媒体"]);
   const simulationTimer = useRef<number | null>(null);
   const importInProgress = useRef(false);
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const thumbnailGeneration = useRef(0);
   const cancellingRef = useRef<Set<string>>(new Set());
   const queueBodyRef = useRef<HTMLDivElement>(null);
   const detailsControlRef = useRef<HTMLDivElement>(null);
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
-  const selectionAnchorId = useRef("");
+  const selectionAnchor = useRef("");
   const suppressRowClick = useRef(false);
   const marqueeStart = useRef<{
     x: number;
@@ -178,10 +215,13 @@ export default function App() {
 
   const activePreset = outputPreset;
   const selectedItems = useMemo(() => queue.filter((item) => item.selected), [queue]);
-  const visibleItems = useMemo(
-    () => queue.filter((item) => item.fileName.toLowerCase().includes(filter.trim().toLowerCase())),
-    [filter, queue]
-  );
+  const visibleItems = useMemo(() => {
+    const query = filter.trim().toLowerCase();
+    return query ? rows.filter((row) => row.fileName.toLowerCase().includes(query)) : rows;
+  }, [filter, rows]);
+  const selectedCount = rows === queue ? selectedItems.length : rows.reduce((sum, row) => sum + Number(row.selected), 0);
+  const pendingCount = rows.length - queue.length;
+  const selectedPending = selectedCount > selectedItems.length;
   const isEncoding = encodingIds.length > 0;
   const totalSourceSize = selectedItems.reduce((sum, item) => sum + item.sizeBytes, 0);
   const totalEstimatedSize = selectedItems.reduce<number | null>(
@@ -291,13 +331,18 @@ export default function App() {
     return () => unlisten?.();
   }, []);
 
+  const nativeDropHandler = useRef(addPaths);
+  nativeDropHandler.current = addPaths;
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    onNativeDrop((paths) => addPaths(paths)).then((dispose) => {
-      unlisten = dispose;
+    let active = true;
+    const registration = onNativeDrop((paths) => {
+      if (active) void nativeDropHandler.current(paths);
     });
-    return () => unlisten?.();
-  }, [activePresetId, activePreset]);
+    return () => {
+      active = false;
+      void registration.then((dispose) => dispose());
+    };
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -320,12 +365,16 @@ export default function App() {
 
   useEffect(() => {
     if (!contextMenu) return;
+    contextMenuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
     const closeOnPointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null;
       if (!target?.closest(".context-menu")) setContextMenu(undefined);
     };
     const closeOnKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setContextMenu(undefined);
+      if (event.key === "Escape") {
+        setContextMenu(undefined);
+        contextMenuOpener.current?.focus({ preventScroll: true });
+      }
     };
     const closeOnViewportChange = () => setContextMenu(undefined);
     window.addEventListener("pointerdown", closeOnPointerDown);
@@ -374,21 +423,106 @@ export default function App() {
 
   async function importVideos(getPaths: () => Promise<string[]>) {
     if (importInProgress.current || !activePreset) return;
+    const presetId = activePreset.id;
     importInProgress.current = true;
-    setIsImporting(true);
     try {
       const paths = await getPaths();
       if (!paths.length) return;
+      setIsImporting(true);
+      setImportDescription("正在查找媒体文件");
       setLastError("");
-      const items = await probePaths(paths, activePreset.id);
-      setQueue((existing) => mergeQueue(existing, items.map((item) => ({ ...item, selected: true, status: "就绪" }))));
-      setLog((lines) => ["已导入 " + items.length + " 个媒体", ...lines].slice(0, 120));
-      if (!items.length) setLastError("没有找到可导入的媒体，或媒体信息读取失败。");
+      const plan = await prepareMediaImport(paths, presetId, queueRef.current.map((item) => item.source));
+      if (!plan.paths.length) {
+        setNotice("所选媒体已在队列中");
+        return;
+      }
+      const sourceOrder = new Set(plan.paths);
+      const cachedSources = new Set(plan.cached.map((item) => item.source));
+      const missing = plan.paths.filter((source) => !cachedSources.has(source));
+      beginImportRows(missing.length ? plan.paths : []);
+      const generation = thumbnailGeneration.current;
+      let imported = 0;
+      const errors: string[] = [];
+      let additions: QueueItem[] = [];
+      let failures: string[] = [];
+      let thumbnails = new Map<string, string>();
+      let timer: number | undefined;
+      const flush = () => {
+        window.clearTimeout(timer);
+        timer = undefined;
+        if (failures.length) {
+          dropImportRows(failures);
+          failures = [];
+        }
+        const ready = additions.map((item) => ({
+          ...item,
+          presetId: pendingPresetIds.current.get(item.source) ?? item.presetId,
+          selected: pendingSelection.current.get(item.source) ?? true,
+          status: "就绪"
+        }));
+        const images = thumbnails;
+        additions = [];
+        thumbnails = new Map();
+        if (!ready.length && !images.size) return;
+        setQueue((current) => {
+          const rows = images.size ? current.map((item) => images.has(item.id) ? { ...item, thumbnail: images.get(item.id) } : item) : current;
+          if (!ready.length) return rows;
+          const incoming = new Map(ready.map((item) => [item.source, images.has(item.id) ? { ...item, thumbnail: images.get(item.id) } : item]));
+          const previous = rows.filter((item) => {
+            if (!sourceOrder.has(item.source)) return true;
+            incoming.set(item.source, item);
+            return false;
+          });
+          for (const source of plan.paths) {
+            const item = incoming.get(source);
+            if (item) previous.push(item);
+          }
+          return previous;
+        });
+      };
+      const scheduleFlush = () => { timer ??= window.setTimeout(flush, 32); };
+      const publish = (items: QueueItem[]) => {
+        if (!items.length) return;
+        const first = imported === 0;
+        imported += items.length;
+        additions.push(...items);
+        if (first) flush();
+        else scheduleFlush();
+        for (const item of items) {
+          scheduleMediaThumbnail(item, () => generation === thumbnailGeneration.current, (thumbnail) => {
+            thumbnails.set(item.id, thumbnail);
+            scheduleFlush();
+          });
+        }
+      };
+      publish(plan.cached);
+      if (missing.length) {
+        const first = missing[0].split(/[\\/]/).pop();
+        setImportDescription(`正在读取 ${first} 等 ${missing.length} 个媒体的信息`);
+        let next = 0;
+        async function probeNext() {
+          while (next < missing.length) {
+            const source = missing[next++];
+            try {
+              publish([await probeMediaFile(source, presetId)]);
+            } catch (error) {
+              errors.push(`${source}：${String(error)}`);
+              failures.push(source);
+              scheduleFlush();
+            }
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(4, missing.length) }, probeNext));
+      }
+      flush();
+      if (errors.length) setLastError(`${errors.length} 个媒体读取失败\n${errors.slice(0, 3).join("\n")}`);
+      setLog((lines) => [`已导入 ${imported} 个媒体${errors.length ? `，失败 ${errors.length} 个` : ""}`, ...errors, ...lines].slice(0, 120));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setLastError(message);
       setLog((lines) => [`导入失败：${message}`, ...lines].slice(0, 120));
     } finally {
+      endImportRows();
       importInProgress.current = false;
       setIsImporting(false);
     }
@@ -398,6 +532,7 @@ export default function App() {
     if (importInProgress.current || !activePreset) return;
     importInProgress.current = true;
     setIsImporting(true);
+    setImportDescription("正在识别序列帧");
     setSequenceImportOpen(false);
     try {
       const paths = await getPaths();
@@ -409,7 +544,7 @@ export default function App() {
         selected: true,
         status: "就绪",
         output: previewOutput(item, activePreset)
-      }))));
+      })), platform.os === "windows"));
       setLog((lines) => [`已导入 ${items.length} 个序列帧媒体`, ...lines].slice(0, 120));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -452,6 +587,11 @@ export default function App() {
   function choosePreset(id: string) {
     const next = presets.find((preset) => preset.id === id);
     if (!next) return;
+    if (pendingCount) {
+      for (const row of rows) {
+        if ("pending" in row && row.selected) pendingPresetIds.current.set(row.source, id);
+      }
+    }
     setActivePresetId(id);
     setOutputPreset({ ...next });
     setQueue((items) =>
@@ -485,15 +625,6 @@ export default function App() {
   async function persistPresetDraft() {
     if (!presetDraft) return;
     const name = presetDraft.name.trim();
-    if (!name) {
-      setNotice("请输入预设名称");
-      return;
-    }
-    const error = compressionError(presetDraft);
-    if (error) {
-      setNotice(error);
-      return;
-    }
     const normalized = normalizePreset({ ...presetDraft, name });
     const saved = await savePreset(normalized);
     setPresets(saved.map(normalizePreset));
@@ -512,11 +643,14 @@ export default function App() {
   function openContextMenu(kind: ContextMenuState["kind"], id: string, event: React.MouseEvent<HTMLElement>) {
     event.preventDefault();
     event.stopPropagation();
+    contextMenuOpener.current = event.currentTarget.matches(".preset-item")
+      ? event.currentTarget.querySelector<HTMLElement>(".preset-apply")
+      : event.currentTarget;
     if (kind === "media") {
       const item = queue.find((entry) => entry.id === id);
       if (item && !item.selected) {
-        setQueue((items) => items.map((entry) => ({ ...entry, selected: entry.id === id })));
-        selectionAnchorId.current = id;
+        changeSelection((source) => source === item.source);
+        selectionAnchor.current = item.source;
       }
     }
     const anchor = event.currentTarget.getBoundingClientRect();
@@ -556,6 +690,7 @@ export default function App() {
 
   function deleteQueueItem(item: QueueItem) {
     if (isItemEncoding(item)) return;
+    dropImportRows([item.source]);
     setQueue((items) => items.filter((entry) => entry.id !== item.id));
     setActiveJobIds((ids) => ids.filter((id) => id !== item.id));
     setMediaInfoItemId((id) => id === item.id ? "" : id);
@@ -683,7 +818,7 @@ export default function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setLastError(message);
-      setNotice("应用设置保存失败");
+      setSettingsMessage(`保存失败：${message}`);
       return;
     }
     setPreferences(next);
@@ -700,17 +835,19 @@ export default function App() {
       outputDir: preferencesDraft.defaultOutputDir,
       keepTimes: preferencesDraft.keepTimesByDefault
     });
-    setNotice("默认设置已应用到当前任务");
+    setSettingsMessage("默认设置已应用到当前任务");
   }
 
   function clearQueue() {
     if (preferences.confirmBeforeClear && !window.confirm("清空当前媒体列表？")) return;
+    thumbnailGeneration.current++;
     setQueue([]);
     setMediaInfoItemId("");
     setMediaEditorItemId("");
   }
 
   async function encodeSelected() {
+    if (importInProgress.current) return;
     const jobs: EncodeJob[] = selectedItems
       .map((item) => ({ item, preset: presetForItem(item, presets, activePreset) }))
       .filter((job): job is EncodeJob => Boolean(job.preset));
@@ -746,7 +883,8 @@ export default function App() {
       setEncodingIds([]);
       setActiveJobIds([]);
       setEncodeStartedAt(null);
-      setQueue((items) => items.map((item) => (item.selected ? { ...item, status: "失败" } : item)));
+      const failedIds = new Set(jobs.map((job) => job.item.id));
+      setQueue((items) => items.map((item) => (failedIds.has(item.id) ? { ...item, status: "失败" } : item)));
     }
   }
 
@@ -832,32 +970,31 @@ export default function App() {
     }
   }
 
-  function updateItemSelection(itemId: string, selected: boolean, shiftKey: boolean) {
-    const visibleIds = visibleItems.map((item) => item.id);
-    const anchorIndex = visibleIds.indexOf(selectionAnchorId.current);
-    const itemIndex = visibleIds.indexOf(itemId);
+  function updateItemSelection(source: string, selected: boolean, shiftKey: boolean) {
+    const visibleSources = visibleItems.map((row) => row.source);
+    const anchorIndex = visibleSources.indexOf(selectionAnchor.current);
+    const itemIndex = visibleSources.indexOf(source);
     if (shiftKey && anchorIndex >= 0 && itemIndex >= 0) {
       const first = Math.min(anchorIndex, itemIndex);
       const last = Math.max(anchorIndex, itemIndex);
-      const range = new Set(visibleIds.slice(first, last + 1));
-      setQueue((items) => items.map((item) => range.has(item.id) ? { ...item, selected } : item));
+      const range = new Set(visibleSources.slice(first, last + 1));
+      changeSelection((path, previous) => range.has(path) ? selected : previous);
     } else {
-      setQueue((items) => items.map((item) => item.id === itemId ? { ...item, selected } : item));
+      changeSelection((path, previous) => path === source ? selected : previous);
     }
-    selectionAnchorId.current = itemId;
+    selectionAnchor.current = source;
   }
 
-  function handleRowClick(event: React.MouseEvent<HTMLElement>, itemId: string) {
+  function handleRowClick(event: React.MouseEvent<HTMLElement>, source: string, selected: boolean) {
     if (suppressRowClick.current) return;
     if ((event.target as HTMLElement).closest("button, input, label, a")) return;
     if (event.shiftKey) {
-      updateItemSelection(itemId, true, true);
+      updateItemSelection(source, true, true);
     } else if (event.ctrlKey || event.metaKey) {
-      const item = queue.find((entry) => entry.id === itemId);
-      updateItemSelection(itemId, !(item?.selected ?? false), false);
+      updateItemSelection(source, !selected, false);
     } else {
-      setQueue((items) => items.map((item) => ({ ...item, selected: item.id === itemId })));
-      selectionAnchorId.current = itemId;
+      changeSelection((path) => path === source);
+      selectionAnchor.current = source;
     }
   }
 
@@ -873,7 +1010,7 @@ export default function App() {
       clientY: event.clientY,
       pointerId: event.pointerId,
       additive: event.ctrlKey || event.metaKey,
-      initialSelected: new Set(queue.filter((item) => item.selected).map((item) => item.id)),
+      initialSelected: new Set(rows.filter((row) => row.selected).map((row) => row.source)),
       dragging: false
     };
   }
@@ -895,17 +1032,15 @@ export default function App() {
       top: Math.min(start.clientY, event.clientY),
       bottom: Math.max(start.clientY, event.clientY)
     };
-    const hitIds = new Set(
-      Array.from(body.querySelectorAll<HTMLElement>("[data-item-id]"))
+    const hits = new Set(
+      Array.from(body.querySelectorAll<HTMLElement>("[data-source]"))
         .filter((row) => intersects(clientRect, row.getBoundingClientRect()))
-        .map((row) => row.dataset.itemId!)
+        .map((row) => row.dataset.source!)
     );
-    const visibleIds = new Set(visibleItems.map((item) => item.id));
-    setQueue((items) => items.map((item) => {
-      if (!visibleIds.has(item.id)) return item;
-      const selected = hitIds.has(item.id) || (start.additive && start.initialSelected.has(item.id));
-      return item.selected === selected ? item : { ...item, selected };
-    }));
+    const visible = new Set(visibleItems.map((row) => row.source));
+    changeSelection((source, previous) => visible.has(source)
+      ? hits.has(source) || (start.additive && start.initialSelected.has(source))
+      : previous);
     setMarquee({
       left: Math.min(start.x, currentX),
       top: Math.min(start.y, currentY),
@@ -949,7 +1084,7 @@ export default function App() {
         </div>
         <div className="titlebar-actions">
           <button className={`adaptive-toggle ${adaptiveConcurrency ? "is-on" : ""}`} role="switch" aria-checked={adaptiveConcurrency} aria-label="自适应并发" title={adaptiveConcurrency ? "自适应并发已开启，按硬件资源调度" : "自适应并发已关闭，任务依次执行"} onClick={toggleAdaptiveConcurrency}><span>自适应并发</span><span className="adaptive-toggle-track" aria-hidden="true"><span /></span></button>
-          <button className="text-icon-button" onClick={() => { setPreferencesDraft(preferences); setSettingsOpen(true); }}><Settings size={17} />设置</button>
+          <button className="text-icon-button" onClick={() => { setPreferencesDraft(preferences); setSettingsMessage(""); setSettingsOpen(true); }}><Settings size={17} />设置</button>
           <button className="text-icon-button" onClick={() => setHelpOpen(true)}><HelpCircle size={17} />帮助</button>
         </div>
       </header>
@@ -985,9 +1120,9 @@ export default function App() {
         <section className="main-workbench">
           <section className={`forecast-panel ${isEncoding ? "is-encoding" : ""}`} aria-label="压缩结果预测">
             <div className="forecast-size">
-              <span className="eyebrow">预计效果 · 选中 {selectedItems.length} 个文件</span>
-              <div><strong>{formatBytes(totalSourceSize)}</strong><span className="forecast-arrow">→</span><strong className="accent">{totalEstimateLabel}</strong></div>
-              <small>{hasCompressionErrors ? "请填写有效的压缩设置" : totalEstimatedSize === null ? "CRF 按画质编码，体积由画面内容决定" : `预计减少 ${savings}% · 根据当前预设估算`}</small>
+              <span className="eyebrow">预计效果 · 选中 {selectedCount} 个文件</span>
+              <div><strong>{selectedPending ? "读取中" : formatBytes(totalSourceSize)}</strong><span className="forecast-arrow">→</span><strong className="accent">{selectedPending ? "待估算" : totalEstimateLabel}</strong></div>
+              <small>{selectedPending ? "正在读取所选媒体的信息" : hasCompressionErrors ? "请填写有效的压缩设置" : totalEstimatedSize === null ? "CRF 按画质编码，体积由画面内容决定" : `预计减少 ${savings}% · 根据当前预设估算`}</small>
             </div>
             {isEncoding && <div className="forecast-metric encode-forecast"><Clock3 size={18} /><span><strong>{remainingTimeLabel}</strong><small>根据当前编码速度估算</small></span></div>}
           </section>
@@ -995,24 +1130,24 @@ export default function App() {
           <section className="queue-panel">
             <header className="queue-toolbar">
               <div className="queue-actions">
-                <div className="add-media-control">
-                  <button className="secondary-button" disabled={isImporting} onClick={() => setAddMenuOpen((open) => !open)}>{isImporting ? <LoaderCircle className="loading-spinner" size={17} /> : <Plus size={17} />}{isImporting ? "载入中…" : "添加媒体"}<ChevronDown size={14} /></button>
-                  {addMenuOpen && <div className="add-media-menu">
-                    <button onClick={() => { setAddMenuOpen(false); importVideos(pickVideoFiles); }}><Film size={17} /><span><strong>视频文件</strong><small>选择一个或多个视频媒体</small></span></button>
-                    <button onClick={() => { setAddMenuOpen(false); importVideos(pickAudioFiles); }}><Zap size={17} /><span><strong>音频文件</strong><small>WAV、MP3、FLAC、AAC、M4A 等</small></span></button>
-                    <button onClick={() => { setAddMenuOpen(false); setSequenceImportOpen(true); }}><Images size={17} /><span><strong>序列帧媒体</strong><small>选择文件夹或序列中的一帧</small></span></button>
+                <div className="add-media-control" ref={addMenuRef} onKeyDown={(event) => { if (event.key === "Escape" && addMenuOpen) { event.stopPropagation(); closeAddMenu(); } }}>
+                  <button className="secondary-button" disabled={isImporting} aria-expanded={addMenuOpen} aria-controls={addMenuOpen ? "add-media-choices" : undefined} onClick={toggleAddMenu}>{isImporting ? <LoaderCircle className="loading-spinner" size={17} /> : <Plus size={17} />}{isImporting ? "载入中…" : "添加媒体"}<ChevronDown size={14} /></button>
+                  {addMenuOpen && <div id="add-media-choices" className="add-media-menu" role="group" aria-label="选择媒体类型">
+                    <button onClick={() => { closeAddMenu(); importVideos(pickVideoFiles); }}><Film size={17} /><span><strong>视频文件</strong><small>选择一个或多个视频媒体</small></span></button>
+                    <button onClick={() => { closeAddMenu(); importVideos(pickAudioFiles); }}><Zap size={17} /><span><strong>音频文件</strong><small>WAV、MP3、FLAC、AAC、M4A 等</small></span></button>
+                    <button onClick={() => { closeAddMenu(); setSequenceImportOpen(true); }}><Images size={17} /><span><strong>序列帧媒体</strong><small>选择文件夹或序列中的一帧</small></span></button>
                   </div>}
                 </div>
                 <button className="icon-only" aria-label="添加文件夹" title="添加文件夹" disabled={isImporting} onClick={() => importVideos(pickFolder)}><Folder size={17} /></button>
                 <button className="quiet-action danger" disabled={!queue.length || isImporting} onClick={clearQueue}><Trash2 size={16} />清空列表</button>
               </div>
               <SearchField value={filter} onChange={setFilter} placeholder="搜索文件" compact />
-              <div className="queue-summary">共 {queue.length} 个文件 · {formatBytes(queue.reduce((sum, item) => sum + item.sizeBytes, 0))}</div>
+              <div className="queue-summary">共 {rows.length} 个文件 · {pendingCount ? `${pendingCount} 个待读取` : formatBytes(queue.reduce((sum, item) => sum + item.sizeBytes, 0))}</div>
             </header>
 
             <div className="queue-head" aria-hidden="true"><span /><span>文件名</span><span>源文件信息</span><span>预计输出</span><span>状态</span><span /></div>
             <div
-              className={`queue-body ${marquee ? "is-marquee-selecting" : ""} ${isImporting ? "is-importing" : ""}`}
+              className={`queue-body ${marquee ? "is-marquee-selecting" : ""}`}
               ref={queueBodyRef}
               aria-busy={isImporting}
               onPointerDown={beginMarquee}
@@ -1022,6 +1157,18 @@ export default function App() {
             >
               {marquee && <span className="selection-marquee" style={marquee} aria-hidden="true" />}
               {visibleItems.length ? visibleItems.map((item, index) => {
+                const checkbox = <label className="row-check" title="按住 Shift 可连续选择" onClick={(event) => event.stopPropagation()}>
+                  <input type="checkbox" aria-label={`选择 ${item.fileName}`} checked={item.selected} onChange={(event) => updateItemSelection(item.source, event.target.checked, (event.nativeEvent as MouseEvent).shiftKey)} />
+                  <span><Check size={12} /></span><em>{index + 1}</em>
+                </label>;
+                if ("pending" in item) {
+                  return <article key={item.source} data-source={item.source} data-pending="true"
+                    className={`media-row ${item.selected ? "is-selected" : ""}`} onClick={(event) => handleRowClick(event, item.source, item.selected)}>
+                    {checkbox}
+                    <div className="media-identity"><span className="video-thumb-fallback"><FilePlus2 size={19} /></span><span className="media-copy"><strong title={item.source}>{item.fileName}</strong><small>{shortPath(item.source)}</small></span></div>
+                    <div className="source-spec"><span>等待读取</span></div><div className="output-spec"><span>待估算</span></div>
+                  </article>;
+                }
                 const itemPreset = presetForItem(item, presets, activePreset);
                 const presetName = presetNameForItem(item, presets, activePreset, activePresetId);
                 const predicted = estimateOutputBytes(item, itemPreset);
@@ -1029,11 +1176,12 @@ export default function App() {
                 return (
                   <article
                     className={`media-row ${item.selected ? "is-selected" : ""}`}
-                    key={item.id}
+                    key={item.source}
+                    data-source={item.source}
                     data-item-id={item.id}
                     tabIndex={0}
                     title={isPanoramaMedia(item) ? "全景禁止裁切；双击编辑片段与 LUT，也可按 Enter 打开" : "双击编辑画幅、裁切、片段与 LUT；也可按 Enter 打开"}
-                    onClick={(event) => handleRowClick(event, item.id)}
+                    onClick={(event) => handleRowClick(event, item.source, item.selected)}
                     onDoubleClick={(event) => {
                       if ((event.target as HTMLElement).closest("button, input, select, label, a")) return;
                       openMediaEditor(item);
@@ -1046,7 +1194,7 @@ export default function App() {
                     }}
                     onContextMenu={(event) => openContextMenu("media", item.id, event)}
                   >
-                    <label className="row-check" title="按住 Shift 可连续选择" onClick={(event) => { event.preventDefault(); event.stopPropagation(); updateItemSelection(item.id, !item.selected, event.shiftKey); }}><input type="checkbox" checked={item.selected} readOnly /><span><Check size={12} /></span><em>{index + 1}</em></label>
+                    {checkbox}
                     <div className="media-identity">{item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 媒体缩略图`} draggable={false} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={19} /> : item.mediaKind === "audio" ? <Zap size={19} /> : <Film size={19} />}</span>}<span className="media-copy"><strong>{item.fileName}</strong><small>{item.mediaKind === "sequence" ? `${item.sequenceFrameCount} 帧 · ${formatDuration(item.duration)}` : item.mediaKind === "audio" ? `音频 · ${formatDuration(item.duration)}` : formatDuration(item.duration)}</small>{presetName && <span className="media-preset" title={`使用预设：${presetName}`}>预设：{presetName}</span>}<button className="path-link source-path" title={item.source} onClick={(event) => { event.stopPropagation(); revealItemPath(item.source); }}>{shortPath(item.source)}</button>{item.mediaKind === "sequence" && <button className="sequence-settings-button" onClick={(event) => { event.stopPropagation(); setSequenceDraft({ ...item }); }}><SlidersHorizontal size={12} />序列设置</button>}{item.mediaKind === "audio" && <label className="row-inline-control" title="音频素材输出视频时使用的画面模式" onClick={(event) => event.stopPropagation()}><span>画面</span><select value={item.audioVisual} onChange={(event) => updateAudioVisual(item.id, event.target.value as QueueItem["audioVisual"])}><option value="timecode">时间码</option><option value="black">纯黑</option><option value="white">纯白</option></select></label>}{item.mediaKind !== "audio" && item.audioTracks === 0 && <button className="audio-attach-control" title={item.externalAudio || "添加外接音频"} onClick={(event) => { event.stopPropagation(); chooseExternalAudio(item.id); }}>{item.externalAudio ? `已添加音频 · ${shortPath(item.externalAudio)}` : "无音轨 · 添加音频"}</button>}{item.externalAudio && item.mediaKind !== "audio" && <button className="audio-clear-control" aria-label="清除外接音频" title="清除外接音频" onClick={(event) => { event.stopPropagation(); clearExternalAudio(item.id); }}><X size={11} /></button>}</span></div>
                     <div className="source-spec"><span>{item.width}×{item.height} · {item.fps}{item.mediaKind === "sequence" && item.sequencePixelAspect !== 1 ? ` · 像素 ${item.sequencePixelAspect.toFixed(2)}x` : ""}</span><span>{item.codec} · {item.mediaKind === "audio" ? "纯音频" : `${item.bitDepth || 8}-bit · 4:2:${item.chroma.slice(-1)}`} · {formatBytes(item.sizeBytes)}</span><span className="media-badges">{item.hasAlpha && <em>Alpha</em>}{item.exportAlphaMask && <em>Alpha 遮罩已启用</em>}{item.mediaKind === "audio" && <em>音频素材</em>}{item.mediaKind === "sequence" && <em>序列帧</em>}{item.hdrMode !== "sdr" && <em>{hdrLabel(item.hdrMode)}</em>}{isSuspectHdr(item) && <em className="suspect" title="源没有写色彩元数据，但宽色域 + 10-bit 提示它可能是 HLG / HDR。打开源信息确认后再按 HDR 编码。">HDR（未标注）</em>}{item.panoramaTagged && <em>自动识别</em>}{item.audioTracks > 1 && <em>{item.audioTracks} 音轨</em>}{item.subtitleTracks > 0 && <em>{item.subtitleTracks} 字幕</em>}{item.mediaKind !== "audio" && <button className={`panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={/\.insv$/i.test(item.source)} title={/\.insv$/i.test(item.source) ? "INSV 原片必须先进行全景拼接" : "点击切换全景状态"} onClick={(event) => { event.stopPropagation(); togglePanorama(item.id); }}>{item.isPanorama ? "全景视频" : "非全景视频"}</button>}</span>{item.hasAlpha && item.mediaKind !== "audio" && <label className="alpha-mask-control" title="从源 Alpha 通道生成独立黑白视频" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={item.exportAlphaMask} onChange={(event) => toggleAlphaMask(item.id, event.target.checked)} /><span>单独导出 Alpha 遮罩</span></label>}</div>
                     <div className="output-spec"><strong>{itemPreset && compressionError(itemPreset) ? "检查压缩设置" : formatEstimatedBytes(predicted)}</strong><span>{itemPreset ? outputFormatLabel(itemPreset) : "未选择预设"}</span><span>{targetResolution(item, itemPreset)}</span>{itemPreset && ["crf", "target_size"].includes(itemPreset.bitrateMode) && compressionSummary(itemPreset) && <span>{compressionSummary(itemPreset)}</span>}{mediaEditSummary(item) && <span className="item-edit-summary" title={mediaEditSummary(item)}>{mediaEditSummary(item)}</span>}</div>
@@ -1055,13 +1203,14 @@ export default function App() {
                   </article>
                 );
               }) : (
-                <div className="empty-state"><FilePlus2 size={28} /><strong>添加媒体开始压缩</strong><span>支持视频、音频文件与序列帧媒体</span><button className="secondary-button" disabled={isImporting} onClick={() => setAddMenuOpen(true)}>选择媒体</button></div>
+                rows.length ? <div className="empty-state"><Search size={28} /><strong>没有匹配的文件</strong><button className="secondary-button" onClick={() => { setFilter(""); document.getElementById("queue-search")?.focus(); }}>清除搜索</button></div> :
+                <div className="empty-state"><FilePlus2 size={28} /><strong>添加媒体开始压缩</strong><span>支持视频、音频文件与序列帧媒体</span><button className="secondary-button" disabled={isImporting} aria-expanded={addMenuOpen} aria-controls={addMenuOpen ? "add-media-choices" : undefined} onClick={toggleAddMenu}>选择媒体</button></div>
               )}
             </div>
-            {isImporting && <div className="import-loading" role="status" aria-live="polite"><LoaderCircle className="loading-spinner" size={28} /><strong>正在载入视频…</strong><span>正在读取媒体信息，请稍候</span></div>}
+            {isImporting && !rows.length && <div className="import-loading" role="status" aria-live="polite"><LoaderCircle className="loading-spinner" size={28} /><strong>正在载入媒体</strong><span>{importDescription}</span></div>}
             <footer className="queue-footer">
-              <label className="select-all" title="支持 Shift 连选、Ctrl/Cmd 多选和拖拽框选"><input type="checkbox" checked={queue.length > 0 && selectedItems.length === queue.length} onChange={(event) => setQueue((items) => items.map((item) => ({ ...item, selected: event.target.checked })))} />已选择 {selectedItems.length} / {queue.length} 个文件</label>
-              <div><span>总大小：{formatBytes(totalSourceSize)}</span><strong>预计输出：{totalEstimateLabel}{totalEstimatedSize !== null && !hasCompressionErrors && savings > 0 && ` (-${savings}%)`}</strong></div>
+              <label className="select-all" title="支持 Shift 连选、Ctrl/Cmd 多选和拖拽框选"><input type="checkbox" checked={rows.length > 0 && selectedCount === rows.length} onChange={(event) => { const selected = event.target.checked; changeSelection(() => selected); }} />已选择 {selectedCount} / {rows.length} 个文件</label>
+              <div><span>总大小：{selectedPending ? "读取中" : formatBytes(totalSourceSize)}</span><strong>预计输出：{selectedPending ? "待估算" : totalEstimateLabel}{!selectedPending && totalEstimatedSize !== null && !hasCompressionErrors && savings > 0 && ` (-${savings}%)`}</strong></div>
             </footer>
           </section>
 
@@ -1086,21 +1235,21 @@ export default function App() {
           {isEncoding ? <div className="overall-progress" aria-label={`总进度 ${overallProgress}%`}>
             <span><strong>总进度 {overallProgress}%</strong><small>预计剩余 {remainingTimeLabel}</small></span>
             <span className="overall-progress-track"><span style={{ width: `${overallProgress}%` }} /></span>
-          </div> : <><span>{selectedItems.length} 个文件</span><span>{formatBytes(totalSourceSize)} → <strong>{totalEstimateLabel}</strong></span></>}
+          </div> : <><span>{selectedCount} 个文件</span><span>{selectedPending ? "读取中" : formatBytes(totalSourceSize)} → <strong>{selectedPending ? "待估算" : totalEstimateLabel}</strong></span></>}
           <span className="hardware-pill"><Zap size={14} />{hardwareSummary}</span>
         </div>
         <div className="details-control" ref={detailsControlRef}>
           <button className="review-button" ref={detailsButtonRef} aria-haspopup="dialog" aria-expanded={detailsOpen} aria-controls={detailsOpen ? "task-details" : undefined} onClick={() => setDetailsOpen((open) => !open)}>查看详情<ChevronDown size={16} /></button>
           {detailsOpen && <section id="task-details" className="details-popover" role="dialog" aria-modal="false" aria-labelledby="task-details-title">
             <header><h2 id="task-details-title">{isEncoding ? "正在压缩" : completedCount ? "最近一次任务" : "任务详情"}</h2><button className="icon-only" aria-label="关闭任务详情" onClick={() => { setDetailsOpen(false); detailsButtonRef.current?.focus(); }}><X size={16} /></button></header>
-            <div className="details-counts" aria-live="polite"><span>完成 <strong>{completedCount}</strong></span><span>失败 <strong>{failedCount}</strong></span><span>总计 <strong>{queue.length}</strong></span></div>
+            <div className="details-counts" aria-live="polite"><span>完成 <strong>{completedCount}</strong></span><span>失败 <strong>{failedCount}</strong></span><span>总计 <strong>{rows.length}</strong></span></div>
             {lastError && <p className="details-error">{lastError}</p>}
             <h3>运行日志</h3>
             <ul className="details-log" aria-label="运行日志">{log.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul>
           </section>}
         </div>
         {isEncoding && <button className="cancel-button" onClick={cancelCurrentEncoding}><Square size={15} />取消任务</button>}
-        <button className="encode-button" disabled={isEncoding || !selectedItems.length || !toolStatus.ok} onClick={encodeSelected}><Play size={20} />{isEncoding ? "正在压缩" : completedCount ? "再次压缩" : "开始压缩"}</button>
+        <button className="encode-button" disabled={isImporting || isEncoding || !selectedItems.length || !toolStatus.ok} onClick={encodeSelected}><Play size={20} />{isEncoding ? "正在压缩" : completedCount ? "再次压缩" : "开始压缩"}</button>
       </footer>
 
       {presetEditorOpen && presetDraft && <PresetEditor
@@ -1116,10 +1265,22 @@ export default function App() {
       {contextMenu && (
         <div
           className="context-menu"
+          ref={contextMenuRef}
           role="menu"
           aria-label={contextMenu.kind === "preset" ? "预设操作" : "媒体操作"}
           style={{ left: contextMenu.left, top: contextMenu.top }}
           onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => contextMenuOpener.current?.focus({ preventScroll: true })}
+          onKeyDown={(event) => {
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+            const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+            const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 :
+              (index + (event.key === "ArrowDown" ? 1 : buttons.length - 1)) % buttons.length;
+            event.preventDefault();
+            buttons[next]?.focus();
+          }}
+          onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setContextMenu(undefined); }}
           onContextMenu={(event) => event.preventDefault()}
         >
           {contextMenu.kind === "preset" ? (() => {
@@ -1145,7 +1306,7 @@ export default function App() {
         </div>
       )}
 
-      {settingsOpen && <Modal title="应用设置" onClose={() => setSettingsOpen(false)} footer={<><button className="secondary-button" disabled={sdkSetupBusy} onClick={() => setPreferencesDraft(defaultPreferences)}>恢复默认</button><button className="primary-button" disabled={sdkSetupBusy} onClick={commitPreferences}>保存设置</button></>}>
+      {settingsOpen && <Modal title="应用设置" onClose={() => setSettingsOpen(false)} footer={<><span className="modal-feedback" role="status">{settingsMessage}</span><button className="secondary-button" disabled={sdkSetupBusy} onClick={() => setPreferencesDraft(defaultPreferences)}>恢复默认</button><button className="primary-button" disabled={sdkSetupBusy} onClick={commitPreferences}>保存设置</button></>}>
         <ThemeSettings colors={preferencesDraft.theme} onChange={(theme) => setPreferencesDraft((draft) => ({ ...draft, theme }))} />
         <div className="modal-grid two-columns">
           <Setting label="默认输出策略"><select value={preferencesDraft.defaultOutputMode} onChange={(event) => setPreferencesDraft((draft) => ({ ...draft, defaultOutputMode: event.target.value as Preset["outputMode"] }))}><option value="subfolder">原位子文件夹</option><option value="in_place">原位导出</option><option value="single_folder">全部到同一目录</option></select></Setting>
@@ -1216,13 +1377,24 @@ export default function App() {
 }
 
 function Modal({ title, children, footer, onClose }: { title: string; children: React.ReactNode; footer: React.ReactNode; onClose: () => void }) {
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <section className="modal-card" role="dialog" aria-modal="true" aria-label={title}>
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    dialog.querySelector<HTMLElement>("[data-initial-focus]")?.focus();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} className="modal-card app-dialog" aria-label={title}
+    onCancel={(event) => { event.preventDefault(); onClose(); }}
+    onClick={(event) => {
+      if (event.target !== event.currentTarget) return;
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+    }}>
       <header><h2>{title}</h2><button className="icon-only" aria-label="关闭" onClick={onClose}><X size={18} /></button></header>
       <div className="modal-body">{children}</div>
       <footer>{footer}</footer>
-    </section>
-  </div>;
+  </dialog>;
 }
 
 function PresetEditor({ draft, platform, onChange, onChooseLut, onChooseOutput, onClose, onSave }: {
@@ -1232,17 +1404,27 @@ function PresetEditor({ draft, platform, onChange, onChooseLut, onChooseOutput, 
   onChooseLut: () => void;
   onChooseOutput: () => void;
   onClose: () => void;
-  onSave: () => void;
+  onSave: () => Promise<void>;
 }) {
-  return <Modal title="编辑我的预设" onClose={onClose} footer={<><button className="secondary-button" onClick={onClose}>取消</button><button className="primary-button" onClick={onSave}>保存预设</button></>}>
+  const [saveError, setSaveError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const validation = !draft.name.trim() ? "请输入预设名称" : compressionError(draft);
+  async function save() {
+    setSaving(true);
+    setSaveError("");
+    try { await onSave(); }
+    catch (error) { setSaveError(`保存失败：${error instanceof Error ? error.message : String(error)}`); }
+    finally { setSaving(false); }
+  }
+  return <Modal title="编辑我的预设" onClose={onClose} footer={<><span className="modal-feedback" role="status">{validation || saveError}</span><button className="secondary-button" onClick={onClose}>取消</button><button className="primary-button" disabled={Boolean(validation) || saving} onClick={save}>保存预设</button></>}>
     <div className="preset-editor-intro"><Edit3 size={18} /><span><strong>独立预设编辑器</strong><small>此处修改预设库，不会直接改变右侧当前任务的输出设置。</small></span></div>
-    <Setting label="预设名称"><input autoFocus value={draft.name} onChange={(event) => onChange({ name: event.target.value })} /></Setting>
+    <Setting label="预设名称"><input data-initial-focus value={draft.name} onChange={(event) => onChange({ name: event.target.value })} /></Setting>
     <OutputSettings preset={draft} platform={platform} onChange={onChange} onChooseLut={onChooseLut} onChooseOutput={onChooseOutput} />
   </Modal>;
 }
 
 function SearchField({ value, onChange, placeholder, compact = false }: { value: string; onChange: (value: string) => void; placeholder: string; compact?: boolean }) {
-  return <label className={`search-field ${compact ? "compact" : ""}`}><Search size={15} /><input value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} /></label>;
+  return <label className={`search-field ${compact ? "compact" : ""}`}><Search size={15} /><input id={compact ? "queue-search" : undefined} aria-label={placeholder} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} /></label>;
 }
 
 function MediaInfoModal({ item, presetName, outputPath, onClose, onTogglePanorama, onSourceColorChange, onRevealSource, onRevealOutput }: {
@@ -1544,9 +1726,15 @@ function sequenceBaseName(stem: string) {
   return prefix || suffix || "sequence";
 }
 
-function mergeQueue(existing: QueueItem[], incoming: QueueItem[]) {
-  const known = new Set(existing.map((item) => item.source.toLowerCase()));
-  return [...existing, ...incoming.filter((item) => !known.has(item.source.toLowerCase()))];
+function mergeQueue(existing: QueueItem[], incoming: QueueItem[], caseInsensitive: boolean) {
+  const key = (source: string) => caseInsensitive ? source.toLowerCase() : source;
+  const known = new Set(existing.map((item) => key(item.source)));
+  return [...existing, ...incoming.filter((item) => {
+    const source = key(item.source);
+    if (known.has(source)) return false;
+    known.add(source);
+    return true;
+  })];
 }
 
 function formatBytes(size: number) {

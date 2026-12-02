@@ -24,6 +24,7 @@ mod insta360;
 use insta360::{is_insv, PanoramaPreferences};
 mod media_edit;
 use media_edit::MediaEdits;
+mod media_import;
 mod sdk_setup;
 mod compression;
 use compression::TargetSizePlan;
@@ -172,6 +173,8 @@ struct QueueItem {
     width: u32,
     height: u32,
     fps: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    frame_rate: String,
     bitrate: u64,
     duration: f64,
     size_bytes: u64,
@@ -275,6 +278,7 @@ impl Default for QueueItem {
             width: 0,
             height: 0,
             fps: "30 fps".into(),
+            frame_rate: String::new(),
             bitrate: 0,
             duration: 0.0,
             size_bytes: 0,
@@ -460,6 +464,9 @@ pub fn run() {
             save_preferences,
             import_lut_files,
             probe_paths,
+            media_import::prepare_media_import,
+            media_import::probe_media_file,
+            media_import::load_media_thumbnail,
             probe_sequence_paths,
             start_encode,
             cancel_encode,
@@ -781,15 +788,14 @@ async fn probe_sequence_paths(
 
 fn collect_sequence_groups(paths: Vec<String>) -> Vec<Vec<PathBuf>> {
     let mut groups: HashMap<String, Vec<(u64, PathBuf)>> = HashMap::new();
-    let mut requested_keys = Vec::new();
-    let has_directory = paths.iter().any(|raw| Path::new(raw).is_dir());
+    let mut selected_by_parent: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
     for raw in paths {
         let path = PathBuf::from(raw);
         if path.is_dir() {
             for entry in WalkDir::new(&path).into_iter().filter_map(Result::ok) {
                 let candidate = entry.path();
-                if candidate.is_file() && is_sequence_frame(candidate) {
+                if is_sequence_frame(candidate) && (entry.file_type().is_file() || (entry.path_is_symlink() && candidate.is_file())) {
                     if let Some((key, frame)) = sequence_key(candidate) {
                         groups
                             .entry(key)
@@ -799,31 +805,24 @@ fn collect_sequence_groups(paths: Vec<String>) -> Vec<Vec<PathBuf>> {
                 }
             }
         } else if path.is_file() && is_sequence_frame(&path) {
-            if let Some((key, _)) = sequence_key(&path) {
-                requested_keys.push(key.clone());
-                if let Some(parent) = path.parent() {
-                    if let Ok(entries) = fs::read_dir(parent) {
-                        for entry in entries.filter_map(Result::ok) {
-                            let candidate = entry.path();
-                            if candidate.is_file() && is_sequence_frame(&candidate) {
-                                if let Some((candidate_key, frame)) = sequence_key(&candidate) {
-                                    if candidate_key == key {
-                                        groups
-                                            .entry(key.clone())
-                                            .or_default()
-                                            .push((frame, candidate));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if let (Some(parent), Some((key, _))) = (path.parent(), sequence_key(&path)) {
+                selected_by_parent.entry(parent.to_owned()).or_default().insert(key);
             }
         }
     }
 
-    if !has_directory && !requested_keys.is_empty() {
-        groups.retain(|key, _| requested_keys.contains(key));
+    // Several selected frames can belong to one folder. Enumerate its entries once.
+    for (parent, keys) in selected_by_parent {
+        let Ok(entries) = fs::read_dir(parent) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !is_sequence_frame(&path) { continue; }
+            if let Some((key, frame)) = sequence_key(&path) {
+                if keys.contains(&key) && entry.file_type().is_ok_and(|kind| kind.is_file() || (kind.is_symlink() && path.is_file())) {
+                    groups.entry(key).or_default().push((frame, path));
+                }
+            }
+        }
     }
     let mut result: Vec<Vec<PathBuf>> = groups
         .into_values()
@@ -2316,7 +2315,7 @@ where
         if path.is_dir() {
             for entry in WalkDir::new(path).into_iter().filter_map(Result::ok) {
                 let candidate = entry.path();
-                if candidate.is_file() && accepts(candidate) {
+                if accepts(candidate) && (entry.file_type().is_file() || (entry.path_is_symlink() && candidate.is_file())) {
                     files.push(candidate.to_path_buf());
                 }
             }
@@ -2398,6 +2397,14 @@ fn display_dimensions(video: &Value) -> (u32, u32) {
 }
 
 fn probe_video(path: &Path, preset_id: &str) -> Result<QueueItem, String> {
+    let mut item = probe_video_metadata(path, preset_id)?;
+    if item.media_kind != "audio" {
+        item.thumbnail = generate_thumbnail(path, item.duration);
+    }
+    Ok(item)
+}
+
+fn probe_video_metadata(path: &Path, preset_id: &str) -> Result<QueueItem, String> {
     let output = command_with_hidden_window(resolve_tool("ffprobe"))
         .args([
             "-v",
@@ -2470,6 +2477,11 @@ fn probe_video(path: &Path, preset_id: &str) -> Result<QueueItem, String> {
     };
     let hdr_signal = detect_hdr_signal(&video, &hdr_mode, &hdr_meta);
     let (display_width, display_height) = display_dimensions(&video);
+    let frame_rate = ["avg_frame_rate", "r_frame_rate"]
+        .into_iter()
+        .filter_map(|key| video[key].as_str())
+        .find(|rate| !rate.is_empty() && *rate != "0/0" && *rate != "0/1")
+        .unwrap_or("");
 
     let mut item = QueueItem {
         id: Uuid::new_v4().to_string(),
@@ -2489,24 +2501,12 @@ fn probe_video(path: &Path, preset_id: &str) -> Result<QueueItem, String> {
         } else {
             1080
         },
-        fps: if has_video {
-            fps_label(
-                video["avg_frame_rate"]
-                    .as_str()
-                    .or_else(|| video["r_frame_rate"].as_str())
-                    .unwrap_or(""),
-            )
-        } else {
-            "30 fps".into()
-        },
+        fps: if has_video { fps_label(frame_rate) } else { "30 fps".into() },
+        frame_rate: frame_rate.to_owned(),
         bitrate: bit_rate,
         duration,
         size_bytes: path.metadata().map(|meta| meta.len()).unwrap_or(0),
-        thumbnail: if has_video {
-            generate_thumbnail(path, duration)
-        } else {
-            String::new()
-        },
+        thumbnail: String::new(),
         has_alpha: has_video && detect_alpha_pixel_format(pixel_format),
         is_panorama: has_video && detect_panorama(&json),
         panorama_tagged: has_video && detect_panorama_tagged(&json),
@@ -2600,14 +2600,15 @@ fn has_audio_stream(path: &Path) -> bool {
 }
 
 fn generate_thumbnail(path: &Path, duration: f64) -> String {
-    let seek_seconds = if duration > 0.0 {
-        (duration * 0.1).clamp(0.1, 3.0)
-    } else {
-        0.1
-    };
-    let seek = format!("{seek_seconds:.3}");
-    let output = command_with_hidden_window(resolve_tool("ffmpeg"))
-        .args(["-v", "error", "-ss", seek.as_str(), "-i"])
+    let mut command = command_with_hidden_window(resolve_tool("ffmpeg"));
+    // A single small JPEG needs little parallelism. Leave cores available
+    // for metadata probes and other thumbnails in the same import.
+    command.args(["-v", "error", "-threads", "2", "-filter_threads", "1"]);
+    if duration >= 1.0 && !is_sequence_frame(path) {
+        command.arg("-ss").arg(format!("{:.3}", (duration * 0.1).min(3.0)));
+    }
+    let output = command
+        .arg("-i")
         .arg(path)
         .args([
             "-frames:v",
@@ -2618,6 +2619,8 @@ fn generate_thumbnail(path: &Path, duration: f64) -> String {
             "image2pipe",
             "-c:v",
             "mjpeg",
+            "-threads",
+            "1",
             "pipe:1",
         ])
         .output();
@@ -7238,8 +7241,8 @@ mod tests {
 
         // 也可以明确否决掉探测结果。
         item.source_color_override = "sdr".into();
-        let filter = color_filter_of(&item, &sdr_target_preset());
-        assert!(filter.contains("transferin=bt709"));
+        assert_eq!(source_color(&item).transfer, "bt709");
+        assert!(color_conversion_filter(&item, &sdr_target_preset()).is_none());
     }
 
     #[test]

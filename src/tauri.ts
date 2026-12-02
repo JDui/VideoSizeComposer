@@ -169,6 +169,49 @@ export async function probePaths(paths: string[], presetId: string): Promise<Que
   return invoke("probe_paths", { paths, presetId });
 }
 
+interface ImportPlan {
+  paths: string[];
+  cached: QueueItem[];
+}
+
+export async function prepareMediaImport(paths: string[], presetId: string, existing: string[]): Promise<ImportPlan> {
+  if (!isTauriRuntime) {
+    const cached = demoQueue(presetId).filter((item) => !existing.includes(item.source));
+    return { paths: cached.map((item) => item.source), cached };
+  }
+  return invoke("prepare_media_import", { paths, presetId, existing });
+}
+
+export function probeMediaFile(source: string, presetId: string): Promise<QueueItem> {
+  return invoke("probe_media_file", { source, presetId });
+}
+
+// Keep preview decoding bounded across successive imports. Queues can already
+// be edited or encoded while their thumbnails arrive.
+const thumbnailTasks: Array<() => Promise<void>> = [];
+let activeThumbnails = 0;
+
+export function scheduleMediaThumbnail(item: QueueItem, wanted: () => boolean, accept: (image: string) => void) {
+  if (!isTauriRuntime || item.mediaKind === "audio" || item.thumbnail) return;
+  thumbnailTasks.push(async () => {
+    if (!wanted()) return;
+    const image = await invoke<string>("load_media_thumbnail", { source: item.source, duration: item.duration });
+    if (image && wanted()) accept(image);
+  });
+  if (activeThumbnails >= 2) return;
+  activeThumbnails++;
+  void (async () => {
+    try {
+      while (thumbnailTasks.length) {
+        // A thumbnail is optional. A decode/IPC failure leaves the media usable.
+        await thumbnailTasks.shift()!().catch(() => {});
+      }
+    } finally {
+      activeThumbnails--;
+    }
+  })();
+}
+
 export async function probeSequencePaths(paths: string[], presetId: string, defaultFps: number): Promise<QueueItem[]> {
   if (!isTauriRuntime) return [];
   return invoke("probe_sequence_paths", { paths, presetId, defaultFps });
@@ -182,9 +225,9 @@ export async function startEncode(jobs: EncodeJob[], adaptive: boolean): Promise
 }
 
 /** Render a real frame with the same editing filters used for encoding. */
-export async function previewMediaEdit(item: QueueItem, preset: Preset, atSeconds: number, compareOriginal = false): Promise<string> {
+export async function previewMediaEdit(item: QueueItem, preset: Preset, atSeconds: number, compareOriginal = false, beforeSeconds: number | null = null): Promise<string> {
   if (!isTauriRuntime) throw new Error("本地媒体静帧预览请在桌面版中使用。");
-  return invoke("preview_media_edit", { item, preset: normalizePreset(preset), atSeconds, compareOriginal });
+  return invoke("preview_media_edit", { item, preset: normalizePreset(preset), atSeconds, compareOriginal, beforeSeconds });
 }
 
 export async function setAdaptiveConcurrency(sessionId: string, enabled: boolean): Promise<void> {

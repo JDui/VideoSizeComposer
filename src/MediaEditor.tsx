@@ -87,10 +87,12 @@ export function MediaEditor({ item, preset, onApply, onClose }: {
   const [zoom, setZoom] = useState("fit");
   const [customRange, setCustomRange] = useState(Boolean(item.edits?.trimStart || item.edits?.trimEnd));
   const [middleSeconds, setMiddleSeconds] = useState(() => Math.min(10, item.duration || 10));
-  const [atSeconds, setAtSeconds] = useState(() => Math.min(item.edits?.trimStart || 0, Math.max(0, item.duration - 0.001)));
-  const [preview, setPreview] = useState("");
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState("");
+  const [cursor, setCursor] = useState<{ time: number; before: number | null }>(() => ({
+    time: Math.min(item.edits?.trimStart || 0, Math.max(0, item.duration - 0.001)), before: null
+  }));
+  const atSeconds = cursor.time;
+  const [preview, setPreview] = useState<{ key: string; settings: string; time: number; src: string }>();
+  const [failure, setFailure] = useState<{ key: string; message: string }>();
   const [lutLoading, setLutLoading] = useState(false);
   const [actionError, setActionError] = useState("");
   const [retry, setRetry] = useState(0);
@@ -108,21 +110,32 @@ export function MediaEditor({ item, preset, onApply, onClose }: {
   const end = finite(draft.trimEnd) && draft.trimEnd > 0 ? draft.trimEnd : duration;
   const selectedDuration = Math.max(0, end - safeStart);
   const validationError = validate(draft, item);
-  const fraction = /^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)/.exec(item.fps);
+  const fraction = /^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)/.exec(item.frameRate || item.fps);
   const parsedFps = item.mediaKind === "sequence" ? item.sequenceFps : fraction ? Number(fraction[1]) / Number(fraction[2]) : parseFloat(item.fps);
   const fps = parsedFps > 0 && finite(parsedFps) ? parsedFps : 30;
   const frameStep = Math.min(1 / fps, duration || 1 / fps);
-  const lastFrameTime = Math.max(0, duration - Math.min(frameStep / 2, 0.001));
+  const frameBefore = (time: number) => Math.max(0, Math.ceil((time - 0.0000005) * fps) - 1) / fps;
+  const lastFrameTime = frameBefore(duration);
   const sourceIdentity = JSON.stringify([item.source, item.sourceColorOverride, item.sequenceFps, item.sequencePixelAspect, item.width, item.height]);
   // The crop tool needs a full-size frame with the same color/LUT treatment.
   // Its geometry changes only the overlay, so dragging does not decode again.
-  const previewEdits: MediaEdits = cropEditing ? { ...draft, trimStart: 0, trimEnd: 0, crop: null, canvasWidth: 0, canvasHeight: 0 } : draft;
+  // A still uses absolute source time. Moving a range boundary alone does not change its pixels.
+  const previewEdits: MediaEdits = { ...draft, trimStart: 0, trimEnd: 0, ...(cropEditing && { crop: null, canvasWidth: 0, canvasHeight: 0 }) };
   const previewPreset: Preset = cropEditing ? { ...preset, resolutionMode: "source" } : preset;
-  const previewKey = JSON.stringify([sourceIdentity, atSeconds, previewEdits, previewPreset, retry]);
+  const previewSettings = JSON.stringify([sourceIdentity, previewEdits, previewPreset]);
+  const previewTime = clamp(atSeconds, 0, lastFrameTime);
+  const previewKey = JSON.stringify([previewSettings, previewTime, cursor.before]);
   const canPreview = !audioOnly && duration > 0 && (cropEditing || !validationError);
   const percent = (time: number) => duration > 0 ? clamp(time / duration * 100, 0, 100) : 0;
-  const thumbnailFallback = !preview && Boolean(item.thumbnail);
-  const displayedImage = preview || item.thumbnail || "";
+  const sameSettings = preview?.settings === previewSettings;
+  const currentFrame = preview?.key === previewKey;
+  const previewError = canPreview && failure?.key === previewKey ? failure.message : "";
+  const previewLoading = canPreview && !currentFrame && !previewError;
+  // Keep a decoded frame on screen while scrubbing, only if it belongs to this cut and treatment.
+  const heldFrame = sameSettings && (currentFrame || (preview.time >= safeStart && preview.time < end));
+  const thumbnailFallback = Boolean(previewError && item.thumbnail && previewTime === 0 && safeStart === 0 && cursor.before === null);
+  const displayedImage = thumbnailFallback ? item.thumbnail : heldFrame ? preview.src : "";
+  const retryPreview = () => { setFailure(undefined); setRetry((value) => value + 1); };
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -142,26 +155,28 @@ export function MediaEditor({ item, preset, onApply, onClose }: {
   }, []);
 
   useEffect(() => {
-    if (!canPreview) { setPreviewLoading(false); return; }
+    if (!canPreview) return;
+    const showFrame = (src: string) => setPreview({ key: previewKey, settings: previewSettings, time: previewTime, src });
     const cached = previewCache.current.get(previewKey);
-    if (cached) { setPreview(cached); setPreviewError(""); setPreviewLoading(false); return; }
+    if (cached) { showFrame(cached); return; }
     let stale = false;
-    setPreviewLoading(true);
-    setPreviewError("");
-    // A frame with a different crop or canvas must not masquerade as the new result.
-    setPreview("");
+    setFailure(undefined);
     const timer = window.setTimeout(() => {
-      previewMediaEdit({ ...item, edits: previewEdits }, previewPreset, clamp(atSeconds, 0, lastFrameTime))
-        .then((result) => {
+      previewMediaEdit({ ...item, edits: previewEdits }, previewPreset, previewTime, false, cursor.before)
+        .then(async (result) => {
+          if (stale) return;
+          const image = new Image();
+          image.src = result;
+          await image.decode();
+          if (stale) return;
           previewCache.current.set(previewKey, result);
           if (previewCache.current.size > 12) previewCache.current.delete(previewCache.current.keys().next().value!);
-          if (!stale) setPreview(result);
+          showFrame(result);
         })
-        .catch((error: unknown) => { if (!stale) { setPreview(""); setPreviewError(String(error)); } })
-        .finally(() => { if (!stale) setPreviewLoading(false); });
-    }, 280);
+        .catch((error: unknown) => { if (!stale) setFailure({ key: previewKey, message: String(error) }); });
+    }, 100);
     return () => { stale = true; window.clearTimeout(timer); };
-  }, [previewKey, canPreview]);
+  }, [previewKey, canPreview, retry]);
 
   const patch = (changes: Partial<MediaEdits>) => {
     const showResult = ["canvasWidth", "canvasHeight", "fit", "lutEnabled", "lutName", "lutIntensity"].some((key) => key in changes);
@@ -172,11 +187,20 @@ export function MediaEditor({ item, preset, onApply, onClose }: {
     });
     setActionError("");
   };
-  const seek = (time: number) => setAtSeconds(clamp(time, 0, lastFrameTime));
-  const setTrim = (part: "start" | "end", value: number) => {
+  const seek = (time: number, before: number | null = null) => setCursor({
+    time: clamp(time, 0, lastFrameTime), before: before ?? (time >= lastFrameTime ? duration : null)
+  });
+  const editBoundary = (part: "start" | "end", value: number) => {
     setCustomRange(true);
-    if (part === "start") patch({ trimStart: precise(clamp(value, 0, Math.max(0, end - frameStep))) });
-    else patch({ trimEnd: Math.min(duration, precise(clamp(value, Math.min(duration, safeStart + frameStep), duration))) });
+    patch(part === "start" ? { trimStart: value } : { trimEnd: value });
+    if (finite(value) && value >= 0 && value <= duration) {
+      if (part === "start") seek(value);
+      else seek(frameBefore(value || duration), value || duration);
+    }
+  };
+  const setTrim = (part: "start" | "end", value: number) => {
+    if (part === "start") editBoundary(part, precise(clamp(value, 0, Math.max(0, end - frameStep))));
+    else editBoundary(part, Math.min(duration, precise(clamp(value, Math.min(duration, safeStart + frameStep), duration))));
   };
   const changeTimeline = (part: TimelinePart, value: number) => {
     const snapped = Math.round(value * fps) / fps;
@@ -282,9 +306,9 @@ export function MediaEditor({ item, preset, onApply, onClose }: {
           {audioOnly && <div className="media-editor-preview-placeholder"><Music2 size={36} /><strong>{item.fileName}</strong><span>拖动时间轴入点与出点，保留所需音频片段</span></div>}
           {!audioOnly && !displayedImage && !previewLoading && !previewError && <div className="media-editor-preview-placeholder"><Film size={30} /><span>静帧预览</span></div>}
           {previewLoading && <div className="media-editor-preview-status" role="status"><LoaderCircle className="spin" size={15} /><span>更新预览</span></div>}
-          {(previewError && !thumbnailFallback || !cropEditing && validationError) && <div className="media-editor-preview-failure" role="alert"><strong>暂时无法预览</strong><span>{previewError || validationError}</span><button className="secondary-button" onClick={() => setRetry((value) => value + 1)}>重试</button></div>}
-          {!audioOnly && !(thumbnailFallback && previewError) && <span className="media-editor-preview-caption">{thumbnailFallback ? "源缩略图 · 当前帧预览尚未载入" : cropEditing ? "拖动白框移动裁切区域 · 拖动角点调整大小" : "画面预览"}</span>}
-          {thumbnailFallback && previewError && <div className="media-editor-preview-fallback" role="status"><span title={previewError}>预览不可用 · 暂用源缩略图</span><button onClick={() => setRetry((value) => value + 1)}>重试</button></div>}
+          {(previewError && !thumbnailFallback || !cropEditing && validationError) && <div className="media-editor-preview-failure" role="alert"><strong>暂时无法预览</strong><span>{previewError || validationError}</span><button className="secondary-button" onClick={retryPreview}>重试</button></div>}
+          {!audioOnly && !thumbnailFallback && <span className="media-editor-preview-caption">{cropEditing ? "拖动白框移动裁切区域 · 拖动角点调整大小" : "画面预览"}</span>}
+          {thumbnailFallback && <div className="media-editor-preview-fallback" role="status"><span title={previewError}>预览不可用 · 暂用源缩略图</span><button onClick={retryPreview}>重试</button></div>}
         </div>
         <div className="media-editor-transport">
           <output className="media-editor-current-time" aria-label="当前播放头时间码">{timecode(atSeconds, fps)}</output>
@@ -305,8 +329,8 @@ export function MediaEditor({ item, preset, onApply, onClose }: {
         </div>
         <div className="media-editor-range-controls">
           <label>源范围<select aria-label="源范围" value={customRange ? "custom" : "full"} onChange={(event) => { setCustomRange(event.target.value === "custom"); if (event.target.value === "full") patch({ trimStart: 0, trimEnd: 0 }); }}><option value="full">完整素材</option><option value="custom">自定义</option></select></label>
-          <label>入点<input aria-label="入点（秒）" type="number" min={0} max={duration} step={0.001} value={finite(draft.trimStart) ? draft.trimStart : ""} onChange={(event) => { setCustomRange(true); patch({ trimStart: event.target.value === "" ? NaN : Number(event.target.value) }); }} /><small>秒</small></label>
-          <label>出点<input aria-label="出点（秒，留空至结尾）" type="number" min={0} max={duration} step={0.001} placeholder={String(rounded(duration))} value={draft.trimEnd > 0 ? draft.trimEnd : ""} onChange={(event) => { setCustomRange(true); patch({ trimEnd: event.target.value === "" ? 0 : Number(event.target.value) }); }} /><small>秒</small></label>
+          <label>入点<input aria-label="入点（秒）" type="number" min={0} max={duration} step={0.001} value={finite(draft.trimStart) ? draft.trimStart : ""} onChange={(event) => editBoundary("start", event.target.value === "" ? NaN : Number(event.target.value))} /><small>秒</small></label>
+          <label>出点<input aria-label="出点（秒，留空至结尾）" type="number" min={0} max={duration} step={0.001} placeholder={String(rounded(duration))} value={draft.trimEnd > 0 ? draft.trimEnd : ""} onChange={(event) => editBoundary("end", event.target.value === "" ? 0 : Number(event.target.value))} /><small>秒</small></label>
           <span className="media-editor-selected-duration"><Clock3 size={13} />保留 <strong>{clock(selectedDuration)}</strong></span>
           <div className="media-editor-middle"><label>居中<input aria-label="居中片段时长（秒）" type="number" min={0.001} max={duration || undefined} step={0.1} value={finite(middleSeconds) ? middleSeconds : ""} onChange={(event) => setMiddleSeconds(event.target.value === "" ? NaN : Number(event.target.value))} /><small>秒</small></label><button className="secondary-button" onClick={keepMiddle} disabled={duration <= 0}>取中间片段</button></div>
         </div>
