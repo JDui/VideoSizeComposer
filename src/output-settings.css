@@ -1,0 +1,21 @@
+.output-settings fieldset.output-group {
+  margin: 0;
+  min-inline-size: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.output-settings fieldset.output-group:disabled,
+.output-settings .setting-field:has(> select:disabled):not(fieldset:disabled *) {
+  opacity: .55;
+}
+
+.output-settings select:disabled,
+.output-settings .output-tabs button:disabled {
+  cursor: not-allowed;
+}
+
+.output-settings .output-tabs button:disabled:hover {
+  color: var(--muted);
+  background: transparent;
+}

@@ -6,11 +6,11 @@ type PendingRow = Pick<QueueItem, "source" | "fileName" | "selected"> & { pendin
 export function useImportRows(queue: QueueItem[], setQueue: Dispatch<SetStateAction<QueueItem[]>>) {
   const [plan, setPlan] = useState(new Map<string, PendingRow>());
   const pendingSelection = useRef(new Map<string, boolean>());
-  const pendingPresetIds = useRef(new Map<string, string>());
+  const pendingPresets = useRef(new Map<string, Pick<QueueItem, "presetId" | "customPreset">>());
 
   function beginImportRows(paths: string[]) {
     pendingSelection.current.clear();
-    pendingPresetIds.current.clear();
+    pendingPresets.current.clear();
     if (!paths.length) return;
     setPlan(new Map(paths.map((source) => {
       const fileName = source.slice(Math.max(source.lastIndexOf("/"), source.lastIndexOf("\\")) + 1);
@@ -29,7 +29,7 @@ export function useImportRows(queue: QueueItem[], setQueue: Dispatch<SetStateAct
 
   function endImportRows() {
     pendingSelection.current.clear();
-    pendingPresetIds.current.clear();
+    pendingPresets.current.clear();
     setPlan((current) => current.size ? new Map() : current);
   }
 
@@ -59,5 +59,5 @@ export function useImportRows(queue: QueueItem[], setQueue: Dispatch<SetStateAct
     }));
   }
 
-  return { rows, beginImportRows, dropImportRows, endImportRows, pendingSelection, pendingPresetIds, changeSelection };
+  return { rows, beginImportRows, dropImportRows, endImportRows, pendingSelection, pendingPresets, changeSelection };
 }

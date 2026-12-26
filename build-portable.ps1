@@ -21,26 +21,40 @@ if ($codexPnpm) {
   $env:PATH = "$pnpmDir;$env:PATH"
 }
 
+$previousTargetDir = $env:CARGO_TARGET_DIR
 Push-Location $root
 try {
+  if (!$env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR = Join-Path ([IO.Path]::GetPathRoot($root)) "temp\VideoSizeComposer\cargo"
+  } else {
+    $env:CARGO_TARGET_DIR = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+  }
   & $pnpm install
   if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
   & $pnpm build:app
   if ($LASTEXITCODE -ne 0) { throw "Application build failed." }
+  & cargo build --manifest-path "src-tauri\Cargo.toml" --release --features custom-protocol --bin vsc
+  if ($LASTEXITCODE -ne 0) { throw "CLI build failed." }
 
   $portableRoot = Join-Path $root "dist"
   $portableDir = Join-Path $portableRoot "VideoSizeComposer"
   # Keep portable config, user LUTs and an already deployed Insta360 SDK.
   New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 
-  Copy-Item -LiteralPath "src-tauri\target\release\videosize-composer.exe" -Destination (Join-Path $portableDir "VideoSizeComposer.exe") -Force
+  $releaseDir = Join-Path $env:CARGO_TARGET_DIR "release"
+  Copy-Item -LiteralPath (Join-Path $releaseDir "videosize-composer.exe") -Destination (Join-Path $portableDir "VideoSizeComposer.exe") -Force
+  Copy-Item -LiteralPath (Join-Path $releaseDir "vsc.exe") -Destination (Join-Path $portableDir "vsc.exe") -Force
+  $skillsDir = Join-Path $portableDir "skills"
+  New-Item -ItemType Directory -Force -Path $skillsDir | Out-Null
+  Copy-Item -LiteralPath "skills\video-size-composer" -Destination $skillsDir -Recurse -Force
 
   foreach ($tool in @("ffmpeg.exe", "ffprobe.exe")) {
-    $found = Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) {
-      Copy-Item -LiteralPath $found.Source -Destination (Join-Path $portableDir $tool) -Force
-    } else {
-      throw "$tool was not found on PATH. Refusing to create a portable build that cannot inspect or encode video."
+    $destination = Join-Path $portableDir $tool
+    $found = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found -and $found.Source -ne $destination) {
+      Copy-Item -LiteralPath $found.Source -Destination $destination -Force
+    } elseif (!(Test-Path -LiteralPath $destination -PathType Leaf)) {
+      throw "$tool was not found on PATH or in the portable folder. Cannot inspect or encode video."
     }
   }
 
@@ -55,6 +69,7 @@ try {
 VideoSize Composer Portable
 
 Run VideoSizeComposer.exe directly.
+For console or agent use, run vsc.exe --help. The matching skill is in skills/video-size-composer/.
 
 This folder is portable. ffmpeg.exe and ffprobe.exe are bundled and required.
 INSV export additionally requires the official Insta360 Desktop Media SDK.
@@ -67,5 +82,6 @@ Windows requires Microsoft Edge WebView2 Runtime, which is normally already inst
   Write-Host "Portable build:"
   Write-Host $portableDir
 } finally {
+  $env:CARGO_TARGET_DIR = $previousTargetDir
   Pop-Location
 }

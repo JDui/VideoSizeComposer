@@ -1,0 +1,4 @@
+interface:
+  display_name: "VideoSize Composer"
+  short_description: "探测本地媒体、合并相机分段、无损截取或按预设批量转码"
+  default_prompt: "用 $video-size-composer 检查这些运动相机分段能否无损合并，预览输出计划。"

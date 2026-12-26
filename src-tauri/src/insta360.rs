@@ -454,7 +454,7 @@ fn run_stitch_command(
 }
 
 pub(super) fn prepare_insv(
-    app: &tauri::AppHandle,
+    app: &dyn ProgressSink,
     item: &QueueItem,
     preset: &Preset,
     output: &Path,
@@ -470,8 +470,7 @@ pub(super) fn prepare_insv(
     let _log_guard = TemporaryFileGuard(log.clone());
     let args = stitch_args(item, preset, &sdk, &intermediate);
     let emit = |progress: u8, message: Option<String>| {
-        let _ = app.emit(
-            "encode-progress",
+        app.report(
             EncodeProgress {
                 item_id: item.id.clone(),
                 progress,

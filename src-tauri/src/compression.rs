@@ -10,6 +10,30 @@ pub(crate) const MIN_VIDEO_BITRATE: u64 = 16_000;
 pub(crate) const MAX_TARGET_ATTEMPTS: usize = 3;
 const MB: f64 = 1_000_000.0;
 
+/// Shared CRF 23 baseline for the target-size budget and metadata forecast.
+pub(crate) fn reference_bpp(codec: &str) -> f64 {
+    match codec {
+        "h265" => 0.065,
+        "av1" => 0.05,
+        _ => 0.10,
+    }
+}
+
+pub(crate) fn crf_bpp(codec: &str, crf: u8) -> f64 {
+    reference_bpp(codec) * 2.0_f64.powf((f64::from(DEFAULT_CRF) - f64::from(crf)) / 6.0)
+}
+
+/// Container headers and packet tables for both metadata and sampled forecasts.
+pub(crate) fn muxed_bytes(payload: f64, frames: f64, audio_packets: f64, container: &str) -> u64 {
+    let mux = match container {
+        "mp4" | "mov" | "m4v" => 2048.0 + frames * 18.0 + audio_packets * 8.0,
+        "webm" | "mkv" => 1024.0 + (frames + audio_packets) * 8.0,
+        "ts" | "mts" | "m2ts" => 4096.0 + payload * 0.07,
+        _ => 4096.0 + payload * 0.015,
+    };
+    (payload + mux).ceil() as u64
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TargetSizePlan {
     pub target_bytes: u64,
@@ -71,12 +95,7 @@ pub(crate) fn target_plan(
     let video_bitrate = video_bitrate.floor() as u64;
     // Empirical starting point, not a content-independent CRF/size conversion.
     // Actual output bytes, rather than this estimate, decide success.
-    let reference_bits_per_pixel = match codec {
-        "h265" => 0.065,
-        "av1" => 0.05,
-        _ => 0.10,
-    };
-    let reference_bitrate = width as f64 * height as f64 * fps * reference_bits_per_pixel;
+    let reference_bitrate = width as f64 * height as f64 * fps * reference_bpp(codec);
     let crf = (f64::from(DEFAULT_CRF) + 6.0 * (reference_bitrate / video_bitrate as f64).log2())
         .round()
         .clamp(5.0, 50.0) as u8;

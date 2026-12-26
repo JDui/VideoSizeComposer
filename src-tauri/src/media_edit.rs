@@ -1,4 +1,5 @@
 use super::*;
+mod preview;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -41,6 +42,17 @@ pub(super) struct MediaCrop {
 
 pub(super) fn effective_preset(item: &QueueItem, preset: &Preset) -> Preset {
     let mut preset = preset.clone();
+    if preset.codec == "copy" {
+        preset.output_container = "source".into();
+        preset.resolution_mode = "source".into();
+        preset.fps_mode = "source".into();
+        preset.hdr_mode = "source".into();
+        preset.color_space = "source".into();
+        preset.bit_depth = "source".into();
+        preset.chroma = "source".into();
+        preset.lut_enabled = false;
+        return preset;
+    }
     if let Some(edits) = &item.edits {
         if let Some(enabled) = edits.lut_enabled {
             preset.lut_enabled = enabled;
@@ -76,10 +88,16 @@ pub(super) fn panorama_locked(item: &QueueItem) -> bool {
 }
 
 pub(super) fn preserve_panorama(item: &QueueItem, preset: &Preset) -> bool {
-    preset.keep_panorama && item.is_panorama && !has_geometry(item)
+    // Stream copy remuxes source metadata; never inject a new projection.
+    preset.codec != "copy" && preset.keep_panorama && item.is_panorama && !has_geometry(item)
 }
 
 pub(super) fn validate(item: &QueueItem, preset: &Preset) -> Result<(), String> {
+    if preset.codec == "copy" && (has_geometry(item)
+        || item.edits.as_ref().is_some_and(|edits| edits.lut_enabled == Some(true)))
+    {
+        return Err("无损编辑仅支持截取和合并。请清除裁切、画幅或 LUT 编辑，或使用转码模式".into());
+    }
     if panorama_locked(item) && has_geometry(item) {
         return Err("全景视频禁止裁切或更改画幅；请保留完整画面，可截取片段与使用 LUT".into());
     }
@@ -189,21 +207,73 @@ pub(super) async fn preview_media_edit(
     at_seconds: f64,
     compare_original: bool,
     before_seconds: Option<f64>,
+    request_id: Option<u64>,
+    quick: Option<bool>,
 ) -> Result<String, String> {
+    let ticket = preview::EXACT.request(request_id);
     tauri::async_runtime::spawn_blocking(move || {
-        render_preview(item, preset, at_seconds, compare_original, before_seconds)
+        ticket.check()?;
+        let quick = quick.unwrap_or(false) && item.media_kind == "video";
+        let plan = preview_plan(item, preset, at_seconds, compare_original, before_seconds, quick)?;
+        render_single(&plan, &ticket)
     })
     .await
     .map_err(|e| format!("预览任务失败：{e}"))?
 }
 
-fn render_preview(
+#[derive(Serialize)]
+pub(super) struct PreviewFrame {
+    seconds: f64,
+    src: String,
+}
+
+#[tauri::command]
+pub(super) async fn preview_media_window(
+    item: QueueItem,
+    preset: Preset,
+    at_seconds: f64,
+    compare_original: bool,
+    request_id: Option<u64>,
+) -> Result<Vec<PreviewFrame>, String> {
+    let ticket = preview::WINDOW.request(request_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        ticket.check()?;
+        if item.media_kind != "video" {
+            return Ok(Vec::new());
+        }
+        let fps = rational_to_f64(&item.frame_rate).unwrap_or(30.0);
+        let plan = preview_plan(item, preset, at_seconds, compare_original, None, false)?;
+        preview::window(&plan, fps, at_seconds, &ticket)
+    })
+    .await
+    .map_err(|e| format!("预取任务失败：{e}"))?
+}
+
+#[tauri::command]
+pub(super) fn cancel_media_preview(request_id: u64) {
+    preview::EXACT.request(Some(request_id));
+    preview::WINDOW.request(Some(request_id));
+}
+
+struct PreviewPlan {
+    input: String,
+    sequence: bool,
+    quick: bool,
+    decode_threads: usize,
+    at: f64,
+    before: Option<f64>,
+    source_range: std::ops::Range<f64>,
+    filters: String,
+}
+
+fn preview_plan(
     mut item: QueueItem,
     preset: Preset,
     at_seconds: f64,
     compare_original: bool,
     before_seconds: Option<f64>,
-) -> Result<String, String> {
+    quick: bool,
+) -> Result<PreviewPlan, String> {
     if item.media_kind == "audio" {
         return Err("音频没有可预览的源画面，可编辑截取时间后导出".into());
     }
@@ -218,6 +288,9 @@ fn render_preview(
         return Err("预览时间需位于源媒体时长内".into());
     }
     let mut preset = effective_preset(&item, &preset);
+    if preset.codec == "copy" {
+        item.source_color_override.clear();
+    }
     if compare_original {
         item.edits = None;
         preset.resolution_mode = "source".into();
@@ -233,17 +306,21 @@ fn render_preview(
             }
         }
     }
-    let input = if item.media_kind == "sequence" {
-        hydrate_sequence_frames(&mut item)?;
+    let sequence_input;
+    let (input, at_seconds, before_seconds) = if !item.segments.is_empty() {
+        timeline::preview_position(&item, at_seconds, before_seconds)?
+    } else if item.media_kind == "sequence" {
+        // A rounded boundary at e.g. 30000/1001 fps can land on either
+        // side of an integer. Keep the out point exclusive at that boundary.
+        let epsilon = (item.sequence_fps * 0.0000005).max(1e-7);
         let frame = match before_seconds {
-            Some(end) => ((end * item.sequence_fps).ceil() as usize).saturating_sub(1),
-            None => (at_seconds * item.sequence_fps).floor() as usize,
+            Some(end) => ((end * item.sequence_fps - epsilon).ceil() as usize).saturating_sub(1),
+            None => (at_seconds * item.sequence_fps + epsilon).floor() as usize,
         };
-        item.sequence_frames
-            .get(frame.min(item.sequence_frames.len().saturating_sub(1)))
-            .ok_or("序列没有可预览的帧")?
+        sequence_input = preview::sequence_image(&mut item, frame)?;
+        (sequence_input.as_str(), at_seconds, before_seconds)
     } else {
-        &item.source
+        (item.source.as_str(), at_seconds, before_seconds)
     };
     let mut filters = Vec::new();
     if let Some(filter) = video_filter(&item, &preset) {
@@ -278,14 +355,49 @@ fn render_preview(
             filters.push(filter);
         }
     }
-    filters.push("scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuvj420p".into());
-    let image_filters = filters.join(",");
-    let mut before = before_seconds;
+    let (width, height) = if quick { (480, 270) } else { (960, 540) };
+    filters.push(format!("scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,format=yuvj420p"));
+    let source_range = item.segments.iter().find(|part| part.source == input).map(|part| {
+        let end = if part.trim_end > 0.0 { part.trim_end } else { part.duration };
+        part.trim_start..end
+    }).unwrap_or(0.0..item.duration);
+    // A long GOP requires decoding every frame from the previous keyframe.
+    // Leave room for the neighbouring window and cap queued 4K/8K surfaces.
+    let pixels = u64::from(item.width) * u64::from(item.height);
+    let limit = if pixels > 9_000_000 { 4 } else if pixels > 4_000_000 { 8 } else { 12 };
+    let cpus = thread::available_parallelism().map_or(4, |n| n.get());
+    let decode_threads = if quick || item.media_kind == "sequence" {
+        1
+    } else {
+        cpus.div_ceil(2).clamp(1, limit)
+    };
+    Ok(PreviewPlan {
+        input: input.to_owned(),
+        sequence: item.media_kind == "sequence",
+        quick,
+        decode_threads,
+        at: at_seconds,
+        before: before_seconds,
+        source_range,
+        filters: filters.join(","),
+    })
+}
+
+fn render_single(plan: &PreviewPlan, ticket: &preview::Ticket<'_>) -> Result<String, String> {
+    let mut before = plan.before;
+    let at_seconds = plan.at;
+    let image_filters = &plan.filters;
     loop {
         let mut ffmpeg = command_with_hidden_window(resolve_tool("ffmpeg"));
-        ffmpeg.args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+        ffmpeg.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-threads", &plan.decode_threads.to_string()]);
         let mut filter = image_filters.clone();
-        if item.media_kind != "sequence" {
+        if plan.quick && plan.source_range.start == 0.0 {
+            // A drag hint only. Rebase preroll so the earlier keyframe can
+            // be emitted, then replace it with a precise seek on release.
+            let seek = before.map_or(at_seconds, |end| (end - 0.000001).max(0.0));
+            ffmpeg.args(["-ss", &format!("{seek:.6}"), "-noaccurate_seek", "-skip_frame", "nokey"]);
+            filter = format!("setpts=PTS-STARTPTS,{image_filters}");
+        } else if !plan.sequence {
             if let Some(end) = before {
                 // Keep keyframe preroll across VFR gaps. FFmpeg rebases timestamps to the seek.
                 let seek = (end.floor() - 1.0).max(0.0);
@@ -300,9 +412,9 @@ fn render_preview(
                 ffmpeg.args(["-ss", &format!("{at_seconds:.6}")]);
             }
         }
-        let result = ffmpeg
+        ffmpeg
             .arg("-i")
-            .arg(input)
+            .arg(&plan.input)
             .args([
                 "-map",
                 "0:v:0",
@@ -319,26 +431,18 @@ fn render_preview(
                 "image2pipe",
                 "-c:v",
                 "mjpeg",
+                "-q:v",
+                if plan.quick { "5" } else { "3" },
                 "pipe:1",
-            ])
-            .output()
-            .map_err(|e| format!("无法启动预览：{e}"))?;
-        if !result.status.success() {
-            return Err(format!(
-                "预览失败：{}",
-                String::from_utf8_lossy(&result.stderr)
-                    .chars()
-                    .take(1200)
-                    .collect::<String>()
-            ));
-        }
+            ]);
+        let result = ticket.run(&mut ffmpeg)?;
         if !result.stdout.is_empty() {
             return Ok(format!(
                 "data:image/jpeg;base64,{}",
                 BASE64_STANDARD.encode(result.stdout)
             ));
         }
-        if before.is_some() || item.media_kind == "sequence" || at_seconds == 0.0 {
+        if plan.quick || before.is_some() || plan.sequence || at_seconds == 0.0 {
             return Err("所选时间范围没有可预览的视频帧".into());
         }
         // A forward seek inside the final displayed frame can hit EOF.
@@ -349,6 +453,17 @@ fn render_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_preview(
+        item: QueueItem,
+        preset: Preset,
+        at: f64,
+        original: bool,
+        before: Option<f64>,
+    ) -> Result<String, String> {
+        let plan = preview_plan(item, preset, at, original, before, false)?;
+        render_single(&plan, &preview::Lane::new().request(None))
+    }
 
     #[test]
     fn media_edit_validation_and_export_arguments() {
@@ -516,9 +631,7 @@ mod tests {
     struct TestDirectory(PathBuf);
     impl TestDirectory {
         fn new() -> Self {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join(format!("vsc-media-edit-{}", Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("vsc-media-edit-{}", Uuid::new_v4()));
             fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -740,6 +853,19 @@ mod tests {
         assert_eq!(frame(3.99, Some(4.004)), blue);
         assert_eq!(frame(3.99, Some(4.005)), red);
         assert_eq!(frame(item.duration - 0.001, None), red);
+        // The file begins at +3s. Both prefetches must return the actual
+        // relative display timestamps, without filling the VFR gap.
+        let batch = |at| {
+            let plan = preview_plan(item.clone(), preset.clone(), at, false, None, false).unwrap();
+            preview::window(&plan, 30.0, at, &preview::Lane::new().request(None)).unwrap()
+        };
+        let head = batch(0.2);
+        assert_eq!(head.len(), 2);
+        assert!((head[1].seconds - 0.066733).abs() < 0.000001);
+        assert_eq!(head[1].src, blue);
+        let tail = batch(3.99);
+        assert!((tail[0].seconds - 4.004).abs() < 0.000001);
+        assert_eq!(tail[0].src, red);
     }
 
     #[test]

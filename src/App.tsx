@@ -1,11 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import packageMetadata from "../package.json";
 import appIcon from "../assets/app-icon.png";
 import { applyTheme } from "./theme";
 import { ThemeSettings } from "./ThemeSettings";
 import { useImportRows } from "./useImportRows";
+import { useCrfForecast } from "./useCrfForecast";
+import { AssociationGuides, sameOutputSettings } from "./AssociationGuides";
+import { useSegmentGroups } from "./useSegmentGroups";
+import { PresetList, PresetMoveMenu, usePresetOrder } from "./PresetList";
 import { Insta360Settings } from "./Insta360Settings";
-import { MediaEditor, mediaEditSummary, constrainMediaEdits, isPanoramaMedia } from "./MediaEditor";
+import { MediaEditor, mediaEditSummary, constrainMediaEdits, isPanoramaMedia, trimOnlyEdits } from "./MediaEditor";
 import {
   Check,
   ChevronDown,
@@ -25,11 +30,12 @@ import {
   PanelLeftOpen,
   Play,
   Plus,
+  Save,
+  ScanLine,
   Search,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
-  MoreHorizontal,
   Square,
   Trash2,
   X,
@@ -43,7 +49,6 @@ import {
   getToolStatus,
   isTauriRuntime,
   loadPresets,
-  loadPreferences,
   normalizePreset,
   patchPreset,
   onEncodeProgress,
@@ -68,6 +73,7 @@ import {
 } from "./tauri";
 import type { AppPreferences, EncodeJob, Hardware, MediaEdits, PlatformInfo, Preset, QueueItem, SourceColorChoice, ToolStatus } from "./types";
 import { codecLabels, compressionError, compressionSummary, OutputSettings, presetSummary } from "./OutputSettings";
+import { outputExtension } from "./outputFormat";
 
 const defaultPlatform: PlatformInfo = { os: "unknown", accelerators: ["auto", "cpu"] };
 const defaultToolStatus: ToolStatus = { ffmpeg: "检测中", ffprobe: "检测中", encoders: [], ok: false };
@@ -119,14 +125,17 @@ function useToggleState(key: string, initial: boolean) {
   return [open, toggle, set] as const;
 }
 
-export default function App() {
+export default function App({ initialPreferences, preferencesError }: {
+  initialPreferences: AppPreferences;
+  preferencesError: string;
+}) {
   const [platform, setPlatform] = useState<PlatformInfo>(defaultPlatform);
   const [toolStatus, setToolStatus] = useState<ToolStatus>(defaultToolStatus);
   const [presets, setPresets] = useState<Preset[]>([]);
   const [activePresetId, setActivePresetId] = useState("");
   const [outputPreset, setOutputPreset] = useState<Preset>();
   const [queue, setQueue] = useState<QueueItem[]>([]);
-  const { rows, beginImportRows, dropImportRows, endImportRows, pendingSelection, pendingPresetIds, changeSelection } = useImportRows(queue, setQueue);
+  const { rows, beginImportRows, dropImportRows, endImportRows, pendingSelection, pendingPresets, changeSelection } = useImportRows(queue, setQueue);
   const [filter, setFilter] = useState("");
   const [presetFilter, setPresetFilter] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -136,6 +145,7 @@ export default function App() {
   const [presetListOpen, togglePresetList] = useToggleState("vsc.presetListOpen", true);
   const [presetEditorOpen, setPresetEditorOpen] = useState(false);
   const [presetDraft, setPresetDraft] = useState<Preset>();
+  const [overwrite, setOverwrite] = useState<{ target: Preset; draft: Preset }>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sdkSetupBusy, setSdkSetupBusy] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -148,8 +158,8 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState>();
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const contextMenuOpener = useRef<HTMLElement | null>(null);
-  const [preferences, setPreferences] = useState<AppPreferences>(defaultPreferences);
-  const [preferencesDraft, setPreferencesDraft] = useState<AppPreferences>(defaultPreferences);
+  const [preferences, setPreferences] = useState(initialPreferences);
+  const [preferencesDraft, setPreferencesDraft] = useState(initialPreferences);
   useEffect(() => {
     if (!addMenuOpen) return;
     addMenuRef.current?.querySelector<HTMLButtonElement>(".add-media-menu button")?.focus();
@@ -173,9 +183,14 @@ export default function App() {
     setAddMenuOpen(false);
     addMenuOpener.current?.focus({ preventScroll: true });
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyTheme(settingsOpen ? preferencesDraft.theme : preferences.theme);
   }, [settingsOpen, preferencesDraft.theme, preferences.theme]);
+  // Hidden WebViews can suspend animation frames. Reveal immediately after
+  // applying the CSS variables, before the device/tool probes start.
+  useLayoutEffect(() => {
+    if (isTauriRuntime) void getCurrentWindow().show();
+  }, []);
   const [adaptiveConcurrency, setAdaptiveConcurrencyState] = useState(false);
   const adaptiveConcurrencyRef = useRef(false);
   const activeSessionRef = useRef("");
@@ -183,20 +198,24 @@ export default function App() {
   const [encodingIds, setEncodingIds] = useState<string[]>([]);
   const [isImporting, setIsImporting] = useState(false);
   const [importDescription, setImportDescription] = useState("");
-  const [activeSessionId, setActiveSessionId] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [activeJobIds, setActiveJobIds] = useState<string[]>([]);
   const [encodeStartedAt, setEncodeStartedAt] = useState<number | null>(null);
   const [clockNow, setClockNow] = useState(Date.now());
   const [marquee, setMarquee] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
-  const [lastError, setLastError] = useState("");
+  const [lastError, setLastError] = useState(preferencesError);
   const [notice, setNotice] = useState("");
+  const presetOrder = usePresetOrder(presets, setPresets, setNotice, setLastError);
   const [log, setLog] = useState<string[]>(["FFmpeg 环境检测中…", "等待添加媒体"]);
   const simulationTimer = useRef<number | null>(null);
   const importInProgress = useRef(false);
   const queueRef = useRef(queue);
   queueRef.current = queue;
   const thumbnailGeneration = useRef(0);
-  const cancellingRef = useRef<Set<string>>(new Set());
+  const cancelTimer = useRef<number>();
+  const cancellingRef = useRef(false);
+  const runningIds = useRef(new Set<string>());
   const queueBodyRef = useRef<HTMLDivElement>(null);
   const detailsControlRef = useRef<HTMLDivElement>(null);
   const detailsButtonRef = useRef<HTMLButtonElement>(null);
@@ -217,16 +236,46 @@ export default function App() {
   const selectedItems = useMemo(() => queue.filter((item) => item.selected), [queue]);
   const visibleItems = useMemo(() => {
     const query = filter.trim().toLowerCase();
-    return query ? rows.filter((row) => row.fileName.toLowerCase().includes(query)) : rows;
+    return query ? rows.filter((row) => row.fileName.toLowerCase().includes(query)
+      || ("members" in row && row.members?.some((part) => part.fileName.toLowerCase().includes(query)))) : rows;
   }, [filter, rows]);
   const selectedCount = rows === queue ? selectedItems.length : rows.reduce((sum, row) => sum + Number(row.selected), 0);
   const pendingCount = rows.length - queue.length;
   const selectedPending = selectedCount > selectedItems.length;
   const isEncoding = encodingIds.length > 0;
+  const merge = useSegmentGroups(queue, setQueue,
+    isImporting || isEncoding || !!mediaEditorItemId || !!mediaInfoItemId,
+    setNotice, setLastError);
+  const mixedPresets = selectedItems.some((item) => !sameOutputSettings(presetForItem(item, presets, activePreset), activePreset));
+  // Equal settings can come from unrelated presets. An overwrite must have a
+  // single, still-existing source, even after switching between custom rows.
+  const baseId = activePresetId || activePreset?.basePresetId;
+  const basePreset = baseId && !mixedPresets && selectedItems.every((item) =>
+    (item.customPreset ? item.customPreset.basePresetId : item.presetId) === baseId)
+    ? presets.find((preset) => preset.id === baseId) : undefined;
+  const overwriteTarget = activePresetId ? undefined : basePreset;
+  const losslessOnly = selectedItems.length > 0 && selectedItems.every((item) => presetForItem(item, presets, activePreset)?.codec === "copy");
+  // Identical output settings can belong to different saved or custom presets.
+  // Inspecting a selection does not apply its settings to any other row.
+  const inspectedPreset = selectedItems[0] && presetForItem(selectedItems[0], presets, activePreset);
+  useLayoutEffect(() => {
+    if (!inspectedPreset || inspectedPreset === activePreset ||
+        !selectedItems.every((item) => sameOutputSettings(presetForItem(item, presets, activePreset), inspectedPreset))) return;
+    setOutputPreset(inspectedPreset);
+    setActivePresetId(selectedItems[0].customPreset ? "" : inspectedPreset.id);
+  }, [inspectedPreset, selectedItems, presets, activePreset]);
   const totalSourceSize = selectedItems.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const forecastJobs = useMemo(() => queue.map(item => ({
+    item, preset: presetForItem(item, presets, activePreset)
+  })), [queue, presets, activePreset]);
+  const crfForecast = useCrfForecast(forecastJobs, isEncoding || isImporting || merge.scanning || !toolStatus.ok, setNotice);
+  const forecastMethod = !crfForecast.count ? "根据当前预设估算"
+    : crfForecast.sampled === 0 ? "CRF 参数快估"
+    : crfForecast.sampled === selectedCount ? "CRF 抽样预测"
+    : `已抽样 ${crfForecast.sampled} / ${selectedCount} 项`;
   const totalEstimatedSize = selectedItems.reduce<number | null>(
     (sum, item) => {
-      const estimate = estimateOutputBytes(item, presetForItem(item, presets, activePreset));
+      const estimate = estimateOutputBytes(item, presetForItem(item, presets, activePreset), crfForecast.get(item)?.bytes);
       return sum === null || estimate === null ? null : sum + estimate;
     },
     0
@@ -235,20 +284,24 @@ export default function App() {
     const preset = presetForItem(item, presets, activePreset);
     return preset && Boolean(compressionError(preset));
   });
-  const totalEstimateLabel = hasCompressionErrors ? "检查压缩设置" : formatEstimatedBytes(totalEstimatedSize);
-  const savings = totalSourceSize > 0 && totalEstimatedSize !== null ? Math.max(0, Math.round((1 - totalEstimatedSize / totalSourceSize) * 100)) : 0;
-  const completedCount = queue.filter((item) => item.status.includes("完成")).length;
-  const failedCount = queue.filter((item) => item.status.includes("失败")).length;
-  const activeDuration = activeJobIds.reduce((sum, id) => sum + editedDuration(queue.find((item) => item.id === id)), 0);
-  const overallProgress = activeDuration > 0
-    ? Math.round(activeJobIds.reduce((sum, id) => {
-        const item = queue.find((entry) => entry.id === id);
-        return sum + editedDuration(item) * (item?.progress ?? 0);
-      }, 0) / activeDuration)
-    : 0;
-  const remainingTimeLabel = isEncoding && encodeStartedAt
-    ? estimateRemainingTime(overallProgress, clockNow - encodeStartedAt)
-    : "";
+  const totalEstimateLabel = hasCompressionErrors ? "检查压缩设置" : crfForecast.unavailable ? "暂无法估算" : formatEstimatedBytes(totalEstimatedSize, !!crfForecast.count);
+  const savings = totalSourceSize > 0 && totalEstimatedSize !== null ? Math.round((1 - totalEstimatedSize / totalSourceSize) * 100) : 0;
+  const activeIds = useMemo(() => new Set(activeJobIds), [activeJobIds]);
+  const batch = isEncoding ? queue.filter((item) => activeIds.has(item.id)) : queue;
+  const completedCount = batch.filter((item) => item.status.includes("完成")).length;
+  const failedCount = batch.filter((item) => item.status.includes("失败")).length;
+  let activeDuration = 0;
+  let processed = 0;
+  for (const item of isEncoding ? batch : []) {
+    const duration = editedDuration(item) || 1;
+    activeDuration += duration;
+    processed += duration * (item.status.includes("失败") ? 100 : item.progress);
+  }
+  const progressRatio = activeDuration > 0 ? processed / activeDuration : 0;
+  const overallProgress = Math.min(isEncoding ? 99 : 100, Math.floor(progressRatio));
+  const remainingTimeLabel = stopping ? "正在取消…" : isEncoding && encodeStartedAt
+    ? estimateRemainingTime(progressRatio, clockNow - encodeStartedAt)
+    : "计算中…";
 
   useEffect(() => {
     let cancelled = false;
@@ -259,23 +312,21 @@ export default function App() {
     });
     (async () => {
       try {
-        const loadedPreferences = await loadPreferences();
-        if (cancelled) return;
-        setPreferences(loadedPreferences);
-        setPreferencesDraft(loadedPreferences);
         const items = await loadPresets();
         if (cancelled) return;
         const normalized = items.map(normalizePreset);
-        const initial = normalized[0] ?? normalizePreset({
+        const preferred = normalized.find((preset) => preset.id === "h265-crf-23") ?? normalized[0];
+        const initial = preferred ?? normalizePreset({
           id: crypto.randomUUID(),
           name: "未保存的输出设置",
-          hardware: loadedPreferences.defaultHardware,
-          outputMode: loadedPreferences.defaultOutputMode,
-          outputDir: loadedPreferences.defaultOutputDir,
-          keepTimes: loadedPreferences.keepTimesByDefault
+          codec: "h265", bitrateMode: "crf", crf: 23, suffix: "_h265_crf23",
+          hardware: initialPreferences.defaultHardware,
+          outputMode: initialPreferences.defaultOutputMode,
+          outputDir: initialPreferences.defaultOutputDir,
+          keepTimes: initialPreferences.keepTimesByDefault
         });
         setPresets(normalized);
-        setActivePresetId(normalized[0]?.id ?? "");
+        setActivePresetId(preferred?.id ?? "");
         setOutputPreset(initial);
         if (!isTauriRuntime) {
           const demo = await probePaths(["demo"], initial.id);
@@ -295,20 +346,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    onEncodeProgress((payload) => {
+    let active = true;
+    const registration = onEncodeProgress((payload) => {
+      if (!active || payload.sessionId !== activeSessionRef.current || !runningIds.current.has(payload.itemId)) return;
       const terminal = payload.ok === true || payload.ok === false;
-      const isCancelling = cancellingRef.current.has(payload.itemId);
+      if (cancellingRef.current && !terminal) return;
       setQueue((items) =>
         items.map((item) => {
           if (item.id !== payload.itemId) return item;
-          // 取消进行中：忽略非终态进度更新，避免把“正在取消”覆盖回“编码中”
-          if (isCancelling && !terminal) {
-            return { ...item, progress: Math.max(item.progress, payload.progress) };
-          }
           return {
             ...item,
-            progress: Math.max(item.progress, payload.progress),
+            progress: terminal ? payload.progress : Math.max(item.progress, payload.progress),
             status: payload.status,
             output: payload.output ?? item.output,
             alphaOutput: payload.ok === false
@@ -322,13 +370,18 @@ export default function App() {
       if (payload.message) setLog((lines) => [payload.message!, ...lines].slice(0, 120));
       if (payload.ok === false && payload.message) setLastError(payload.message);
       if (terminal) {
-        cancellingRef.current.delete(payload.itemId);
+        runningIds.current.delete(payload.itemId);
         setEncodingIds((ids) => ids.filter((id) => id !== payload.itemId));
+        // A very short copy can finish before startEncode resolves. In that
+        // case React may batch the entire run without an isEncoding change.
+        if (!runningIds.current.size) resetSession();
       }
-    }).then((dispose) => {
-      unlisten = dispose;
     });
-    return () => unlisten?.();
+    return () => {
+      active = false;
+      void registration.then((dispose) => dispose());
+      window.clearTimeout(cancelTimer.current);
+    };
   }, []);
 
   const nativeDropHandler = useRef(addPaths);
@@ -350,11 +403,17 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  function resetSession() {
+    window.clearTimeout(cancelTimer.current);
+    setEncodeStartedAt(null);
+    setStarting(false);
+    setStopping(false);
+    cancellingRef.current = false;
+    activeSessionRef.current = "";
+  }
+
   useEffect(() => {
-    if (!isEncoding) {
-      setActiveSessionId("");
-      activeSessionRef.current = "";
-    }
+    if (!isEncoding) resetSession();
   }, [isEncoding]);
 
   useEffect(() => {
@@ -431,7 +490,8 @@ export default function App() {
       setIsImporting(true);
       setImportDescription("正在查找媒体文件");
       setLastError("");
-      const plan = await prepareMediaImport(paths, presetId, queueRef.current.map((item) => item.source));
+      const plan = await prepareMediaImport(paths, presetId,
+        queueRef.current.flatMap((item) => item.segments?.map((part) => part.source) ?? [item.source]));
       if (!plan.paths.length) {
         setNotice("所选媒体已在队列中");
         return;
@@ -440,6 +500,9 @@ export default function App() {
       const cachedSources = new Set(plan.cached.map((item) => item.source));
       const missing = plan.paths.filter((source) => !cachedSources.has(source));
       beginImportRows(missing.length ? plan.paths : []);
+      for (const source of missing) {
+        pendingPresets.current.set(source, { presetId, customPreset: activePresetId ? undefined : activePreset });
+      }
       const generation = thumbnailGeneration.current;
       let imported = 0;
       const errors: string[] = [];
@@ -454,9 +517,9 @@ export default function App() {
           dropImportRows(failures);
           failures = [];
         }
-        const ready = additions.map((item) => ({
+        const ready: QueueItem[] = additions.map((item) => ({
           ...item,
-          presetId: pendingPresetIds.current.get(item.source) ?? item.presetId,
+          ...(pendingPresets.current.get(item.source) ?? { customPreset: activePresetId ? undefined : activePreset }),
           selected: pendingSelection.current.get(item.source) ?? true,
           status: "就绪"
         }));
@@ -465,7 +528,10 @@ export default function App() {
         thumbnails = new Map();
         if (!ready.length && !images.size) return;
         setQueue((current) => {
-          const rows = images.size ? current.map((item) => images.has(item.id) ? { ...item, thumbnail: images.get(item.id) } : item) : current;
+          const withThumbnail = (item: QueueItem) => images.has(item.id) ? { ...item, thumbnail: images.get(item.id) } : item;
+          const rows = images.size ? current.map((item) => item.members?.some((part) => images.has(part.id))
+            ? { ...withThumbnail(item), members: item.members.map(withThumbnail) }
+            : withThumbnail(item)) : current;
           if (!ready.length) return rows;
           const incoming = new Map(ready.map((item) => [item.source, images.has(item.id) ? { ...item, thumbnail: images.get(item.id) } : item]));
           const previous = rows.filter((item) => {
@@ -541,6 +607,7 @@ export default function App() {
       const items = await probeSequencePaths(paths, activePreset.id, preferences.defaultSequenceFps);
       setQueue((existing) => mergeQueue(existing, items.map((item) => ({
         ...item,
+        customPreset: activePresetId ? undefined : activePreset,
         selected: true,
         status: "就绪",
         output: previewOutput(item, activePreset)
@@ -576,11 +643,16 @@ export default function App() {
 
   function updateActivePreset(patch: Partial<Preset>) {
     if (!activePreset) return;
-    const next = patchPreset(activePreset, patch);
+    const next = { ...patchPreset(activePreset, { ...patch, id: crypto.randomUUID() }), basePresetId: basePreset?.id };
+    if (pendingCount) {
+      for (const row of rows) {
+        if ("pending" in row && row.selected) pendingPresets.current.set(row.source, { presetId: next.id, customPreset: next });
+      }
+    }
     setOutputPreset(next);
     setActivePresetId("");
-    setQueue((items) => items.map((item) => item.selected && item.presetId === next.id
-      ? { ...item, output: previewOutput(item, next), progress: 0, status: item.status.includes("编码") ? item.status : "就绪" }
+    setQueue((items) => items.map((item) => item.selected && !isItemEncoding(item)
+      ? { ...item, presetId: next.id, customPreset: next, output: previewOutput(item, next), progress: 0, status: "就绪", alphaOutput: "" }
       : item));
   }
 
@@ -589,15 +661,15 @@ export default function App() {
     if (!next) return;
     if (pendingCount) {
       for (const row of rows) {
-        if ("pending" in row && row.selected) pendingPresetIds.current.set(row.source, id);
+        if ("pending" in row && row.selected) pendingPresets.current.set(row.source, { presetId: id, customPreset: undefined });
       }
     }
     setActivePresetId(id);
     setOutputPreset({ ...next });
     setQueue((items) =>
       items.map((item) =>
-        item.selected
-          ? { ...item, presetId: id, output: previewOutput(item, next), progress: 0, status: "就绪" }
+        item.selected && !isItemEncoding(item)
+          ? { ...item, presetId: id, customPreset: undefined, output: previewOutput(item, next), progress: 0, status: "就绪", alphaOutput: "" }
           : item
       )
     );
@@ -606,6 +678,7 @@ export default function App() {
   function createPreset() {
     const next = patchPreset(activePreset ?? normalizePreset({}), {
       id: crypto.randomUUID(),
+      groupId: "",
       name: "新预设",
       codec: activePreset?.codec ?? "h265",
       hardware: activePreset?.hardware ?? preferences.defaultHardware,
@@ -622,20 +695,66 @@ export default function App() {
     setPresetEditorOpen(true);
   }
 
+  async function writeLibraryPreset(preset: Preset, replacingDraft?: Preset) {
+    const saved = await savePreset(normalizePreset(preset));
+    const updated = saved.find((entry) => entry.id === preset.id);
+    if (!updated) throw new Error("未找到保存后的预设");
+    setPresets(saved);
+    if (replacingDraft || updated.id === activePresetId) {
+      setActivePresetId(updated.id);
+      setOutputPreset(updated);
+    }
+    if (replacingDraft) {
+      for (const row of rows) {
+        if ("pending" in row && row.selected && pendingPresets.current.get(row.source)?.customPreset?.id === replacingDraft.id) {
+          pendingPresets.current.set(row.source, { presetId: updated.id });
+        }
+      }
+    }
+    setQueue((items) => items.map((item) => {
+      const linked = !item.customPreset && item.presetId === updated.id;
+      const editing = replacingDraft && item.selected && item.customPreset?.id === replacingDraft.id;
+      if ((!linked && !editing) || isItemEncoding(item)) return item;
+      return { ...item, presetId: updated.id, customPreset: undefined,
+        output: previewOutput(item, updated), progress: 0, status: "就绪", alphaOutput: "" };
+    }));
+  }
+
   async function persistPresetDraft() {
     if (!presetDraft) return;
-    const name = presetDraft.name.trim();
-    const normalized = normalizePreset({ ...presetDraft, name });
-    const saved = await savePreset(normalized);
-    setPresets(saved.map(normalizePreset));
+    await writeLibraryPreset({ ...presetDraft, name: presetDraft.name.trim() });
     setPresetEditorOpen(false);
     setNotice("预设已保存");
+  }
+
+  async function overwriteOriginal() {
+    if (!overwrite) return;
+    const { draft, target } = overwrite;
+    if (draft.id !== activePreset?.id || draft.basePresetId !== target.id || overwriteTarget?.id !== target.id) {
+      throw new Error("当前设置已变化，请重新选择要覆盖的预设。");
+    }
+    // The ordinary save operation also creates new presets. Do not let a
+    // deleted source turn an overwrite into a silent re-creation.
+    const original = (await loadPresets()).find((entry) => entry.id === target.id);
+    if (!original) throw new Error("原预设已删除，请将当前设置另存为新预设。");
+    if (original.name !== target.name) throw new Error("原预设已重命名，请重新选择后再覆盖。");
+    await writeLibraryPreset({ ...draft, id: original.id, name: original.name, groupId: original.groupId }, draft);
+    setOverwrite(undefined);
+    setNotice(`已覆盖预设“${original.name}”`);
   }
 
   async function deleteSavedPreset(preset: Preset) {
     if (!window.confirm(`删除预设“${preset.name}”？此操作不会影响当前输出设置。`)) return;
     const saved = await removePreset(preset.id);
     setPresets(saved.map(normalizePreset));
+    for (const [source, pending] of pendingPresets.current) {
+      if (pending.presetId === preset.id && !pending.customPreset) {
+        pendingPresets.current.set(source, { ...pending, customPreset: preset });
+      }
+    }
+    // A deleted preset must not fall through to another row's active settings.
+    setQueue((items) => items.map((item) => item.presetId === preset.id && !item.customPreset
+      ? { ...item, customPreset: preset } : item));
     if (activePresetId === preset.id) setActivePresetId("");
     setNotice("预设已删除");
   }
@@ -658,7 +777,7 @@ export default function App() {
     const clientX = keyboardClick ? anchor.right : event.clientX;
     const clientY = keyboardClick ? anchor.bottom : event.clientY;
     const width = 208;
-    const height = 184;
+    const height = kind === "preset" ? 304 : 184;
     setContextMenu({
       kind,
       id,
@@ -675,7 +794,7 @@ export default function App() {
   }
 
   function isItemEncoding(item: QueueItem) {
-    return encodingIds.includes(item.id) || item.status.includes("编码") || item.status.includes("排队");
+    return (isEncoding && activeIds.has(item.id)) || item.status.includes("编码") || item.status.includes("排队");
   }
 
   function resetQueueItem(item: QueueItem) {
@@ -717,7 +836,9 @@ export default function App() {
     setQueue((items) => items.map((item) => {
       if (item.id !== itemId || isItemEncoding(item)) return item;
       const preset = presetForItem(item, presets, activePreset);
-      const next = { ...item, edits: constrainMediaEdits(item, edits), progress: 0, status: "就绪", alphaOutput: "" };
+      const changes = constrainMediaEdits(item, edits);
+      const edited = changes.trimStart || changes.trimEnd || changes.crop || changes.canvasWidth || changes.lutEnabled !== null;
+      const next = { ...item, edits: edited ? changes : undefined, progress: 0, status: "就绪", alphaOutput: "" };
       return { ...next, output: preset ? previewOutput(next, preset) : "" };
     }));
     setMediaEditorItemId("");
@@ -839,6 +960,7 @@ export default function App() {
   }
 
   function clearQueue() {
+    if (isEncoding) return;
     if (preferences.confirmBeforeClear && !window.confirm("清空当前媒体列表？")) return;
     thumbnailGeneration.current++;
     setQueue([]);
@@ -847,9 +969,12 @@ export default function App() {
   }
 
   async function encodeSelected() {
-    if (importInProgress.current) return;
+    if (importInProgress.current || activeSessionRef.current || merge.scanning) return;
     const jobs: EncodeJob[] = selectedItems
-      .map((item) => ({ item, preset: presetForItem(item, presets, activePreset) }))
+      .map((item) => {
+        const preset = presetForItem(item, presets, activePreset);
+        return { item: preset?.codec === "copy" ? copySource(item) : item, preset };
+      })
       .filter((job): job is EncodeJob => Boolean(job.preset));
     if (!jobs.length || !toolStatus.ok) return;
     const invalidJob = jobs.find((job) => compressionError(job.preset));
@@ -858,39 +983,54 @@ export default function App() {
       return;
     }
 
+    crfForecast.stop();
     if (preferences.autoOpenDetails) setDetailsOpen(true);
     setLastError("");
-    setEncodingIds(jobs.map((job) => job.item.id));
-    setActiveJobIds(jobs.map((job) => job.item.id));
-    setEncodeStartedAt(Date.now());
-    setClockNow(Date.now());
+    const session = crypto.randomUUID();
+    const ids = jobs.map((job) => job.item.id);
+    const pending = new Set(ids);
+    window.clearTimeout(cancelTimer.current);
+    cancellingRef.current = false;
+    activeSessionRef.current = session;
+    runningIds.current = new Set(ids);
+    setStarting(true);
+    setStopping(false);
+    setEncodingIds(ids);
+    setActiveJobIds(ids);
+    setEncodeStartedAt(null);
     setQueue((items) =>
-      items.map((item) => (item.selected
-        ? { ...item, status: "排队中", progress: 0, alphaOutput: "" }
+      items.map((item) => (pending.has(item.id)
+        ? { ...item, status: "排队中", progress: 0, output: "", alphaOutput: "" }
         : item))
     );
     try {
       // Start serially so a switch changed during preflight cannot launch stale parallel work.
-      const session = await startEncode(jobs, false);
-      activeSessionRef.current = session;
+      await startEncode(jobs, false, session);
+      if (activeSessionRef.current !== session) return;
+      setStarting(false);
+      const startedAt = Date.now();
+      setEncodeStartedAt(startedAt);
+      setClockNow(startedAt);
       if (adaptiveConcurrencyRef.current) syncAdaptiveConcurrency(session);
-      setActiveSessionId(session);
       setLog((lines) => [`编码会话已启动 · ${session}`, ...lines].slice(0, 120));
-      if (!isTauriRuntime) simulateEncode(jobs.map((job) => job.item.id));
+      if (!isTauriRuntime) simulateEncode(ids, session);
     } catch (error) {
+      if (activeSessionRef.current !== session) return;
+      runningIds.current.clear();
       const message = error instanceof Error ? error.message : String(error);
       setLastError(message);
       setEncodingIds([]);
       setActiveJobIds([]);
-      setEncodeStartedAt(null);
+      resetSession();
       const failedIds = new Set(jobs.map((job) => job.item.id));
       setQueue((items) => items.map((item) => (failedIds.has(item.id) ? { ...item, status: "失败" } : item)));
     }
   }
 
-  function simulateEncode(ids: string[]) {
+  function simulateEncode(ids: string[], session: string) {
     const progressById = new Map(ids.map((id) => [id, 0]));
     simulationTimer.current = window.setInterval(() => {
+      if (activeSessionRef.current !== session) return;
       const running = ids.filter((id) => (progressById.get(id) ?? 0) > 0 && (progressById.get(id) ?? 0) < 100);
       const limit = adaptiveConcurrencyRef.current ? Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 1) / 4))) : 1;
       const selected = [...running];
@@ -939,11 +1079,12 @@ export default function App() {
     const enabled = !adaptiveConcurrencyRef.current;
     adaptiveConcurrencyRef.current = enabled;
     setAdaptiveConcurrencyState(enabled);
-    if (activeSessionRef.current) syncAdaptiveConcurrency(activeSessionRef.current);
+    if (!starting && activeSessionRef.current) syncAdaptiveConcurrency(activeSessionRef.current);
   }
 
   async function cancelCurrentEncoding() {
-    if (!isEncoding) return;
+    const session = activeSessionRef.current;
+    if (!isEncoding || !session || starting || cancellingRef.current) return;
     if (!isTauriRuntime) {
       if (simulationTimer.current !== null) window.clearInterval(simulationTimer.current);
       simulationTimer.current = null;
@@ -952,20 +1093,27 @@ export default function App() {
       setLog((lines) => ["编码任务已取消", ...lines].slice(0, 120));
       return;
     }
-    if (!activeSessionId) return;
-    const pending = new Set(encodingIds);
+    const pending = new Set(runningIds.current);
+    cancellingRef.current = true;
+    setStopping(true);
+    setQueue((items) => items.map((item) => pending.has(item.id) ? { ...item, status: "正在取消" } : item));
     try {
-      await cancelEncode(activeSessionId);
-      pending.forEach((id) => cancellingRef.current.add(id));
-      setQueue((items) => items.map((item) => pending.has(item.id) ? { ...item, status: "正在取消" } : item));
+      await cancelEncode(session);
+      if (activeSessionRef.current !== session || !runningIds.current.size) return;
       setLog((lines) => ["正在取消编码任务…", ...lines].slice(0, 120));
-      // 兜底：若后端事件迟迟未到，确保任务最终进入“已取消”终态
-      window.setTimeout(() => {
-        setQueue((items) => items.map((item) => cancellingRef.current.has(item.id) ? { ...item, status: "已取消", progress: 0 } : item));
-        pending.forEach((id) => cancellingRef.current.delete(id));
-        setEncodingIds((ids) => ids.filter((id) => !pending.has(id)));
+      cancelTimer.current = window.setTimeout(() => {
+        if (activeSessionRef.current !== session || !cancellingRef.current) return;
+        const waiting = new Set(runningIds.current);
+        runningIds.current.clear();
+        setQueue((items) => items.map((item) => waiting.has(item.id) ? { ...item, status: "已取消", progress: 0 } : item));
+        setEncodingIds([]);
       }, 45000);
     } catch (error) {
+      if (activeSessionRef.current !== session || !runningIds.current.size) return;
+      cancellingRef.current = false;
+      setStopping(false);
+      setQueue((items) => items.map((item) => pending.has(item.id) && item.status === "正在取消"
+        ? { ...item, status: item.progress > 0 ? "编码中" : "排队中" } : item));
       setLastError(error instanceof Error ? error.message : String(error));
     }
   }
@@ -1062,21 +1210,14 @@ export default function App() {
     setMarquee(null);
   }
 
-  const hardwareSummary = hardwareLabel(activePreset?.hardware ?? "auto", platform);
+  const hardwareSummary = mixedPresets ? "多种输出设置" : activePreset?.codec === "copy" ? "无损复制" : hardwareLabel(activePreset?.hardware ?? "auto", platform);
   const filteredPresets = presets.filter((preset) =>
     `${preset.name} ${codecLabels[preset.codec]} ${presetSummary(preset)}`.toLowerCase().includes(presetFilter.trim().toLowerCase())
   );
 
-  const presetGroups = [
-    { id: "common", label: "日常压缩" },
-    { id: "hdr", label: "HDR 与色彩" },
-    { id: "editing", label: "后期编辑" }
-  ].map((group) => ({ ...group, items: filteredPresets.filter((preset) =>
-    (preset.codec === "prores" ? "editing" : ["hlg", "hdr10", "dolby_vision"].includes(preset.hdrMode) ? "hdr" : "common") === group.id
-  ) })).filter((group) => group.items.length);
-
   return (
     <main className="composer-shell" onDragOver={(event) => event.preventDefault()} onDrop={handleBrowserDrop(addPaths)}>
+      {adaptiveConcurrency && <div className="adaptive-edge" aria-hidden="true" />}
       <header className="titlebar">
         <div className="brand-lockup">
           <img className="brand-mark" src={appIcon} alt="" aria-hidden="true" />
@@ -1099,20 +1240,9 @@ export default function App() {
             <SearchField value={presetFilter} onChange={setPresetFilter} placeholder="搜索我的预设" />
 
             <button className="preset-section-title" aria-expanded={presetListOpen} onClick={togglePresetList}><span>我的预设 <small>{filteredPresets.length}</small></span><ChevronDown size={15} className={presetListOpen ? "rotated" : ""} /></button>
-            {presetListOpen && <div className="preset-list">
-              {presetGroups.map((group) => <section className="preset-group" key={group.id} aria-label={group.label}>
-                <h3>{group.label}<small>{group.items.length}</small></h3>
-                {group.items.map((preset) => (
-                  <div key={preset.id} className={`preset-item ${preset.id === activePresetId ? "is-active" : ""}`} onContextMenu={(event) => openContextMenu("preset", preset.id, event)}>
-                    <button className="preset-apply" title={`${preset.name}\n${codecLabels[preset.codec]} · ${presetSummary(preset)}`} aria-pressed={preset.id === activePresetId} onClick={() => choosePreset(preset.id)}>
-                      <span className="preset-copy"><strong>{preset.name}</strong><small>{presetSummary(preset)}</small></span>
-                    </button>
-                    <button className="preset-more icon-only" aria-label={`操作预设 ${preset.name}`} title="预设操作" aria-haspopup="menu" aria-expanded={contextMenu?.kind === "preset" && contextMenu.id === preset.id} onClick={(event) => openContextMenu("preset", preset.id, event)}><MoreHorizontal size={15} /></button>
-                  </div>
-                ))}
-              </section>)}
-              {!filteredPresets.length && <span className="no-presets">没有匹配的预设，可点击“新建”创建。</span>}
-            </div>}
+            {presetListOpen && <PresetList items={filteredPresets} active={activePresetId} order={presetOrder}
+              menu={contextMenu?.kind === "preset" ? contextMenu.id : undefined} searching={!!presetFilter.trim()}
+              choose={choosePreset} openMenu={(id, event) => openContextMenu("preset", id, event)} />}
 
           </>}
         </aside>
@@ -1120,11 +1250,19 @@ export default function App() {
         <section className="main-workbench">
           <section className={`forecast-panel ${isEncoding ? "is-encoding" : ""}`} aria-label="压缩结果预测">
             <div className="forecast-size">
-              <span className="eyebrow">预计效果 · 选中 {selectedCount} 个文件</span>
+              <span className="forecast-selection">预计效果<small>选中 {selectedCount} 个文件</small></span>
               <div><strong>{selectedPending ? "读取中" : formatBytes(totalSourceSize)}</strong><span className="forecast-arrow">→</span><strong className="accent">{selectedPending ? "待估算" : totalEstimateLabel}</strong></div>
-              <small>{selectedPending ? "正在读取所选媒体的信息" : hasCompressionErrors ? "请填写有效的压缩设置" : totalEstimatedSize === null ? "CRF 按画质编码，体积由画面内容决定" : `预计减少 ${savings}% · 根据当前预设估算`}</small>
+              {crfForecast.available > 0 && !hasCompressionErrors && <button
+                className="forecast-sample" type="button"
+                title={crfForecast.progress ? "停止抽样，保留已完成的预测" : `将对 ${crfForecast.available} 个普通视频的保留区间分段试压，不写入输出文件。实际体积取决于完整画面内容。`}
+                onClick={crfForecast.progress ? crfForecast.stop : crfForecast.sample}>
+                {crfForecast.progress ? <><LoaderCircle size={14} className="loading-spinner" />停止 {crfForecast.progress}</>
+                  : <><ScanLine size={15} />{crfForecast.sampled === crfForecast.available ? "重新抽样" : "抽样预测"}</>}
+              </button>}
+              <span className="forecast-note">{selectedPending ? "正在读取所选媒体的信息" : hasCompressionErrors ? "请填写有效的压缩设置"
+                : crfForecast.unavailable ? "部分素材缺少有效估值" : totalEstimatedSize === null ? "正在估算体积" : <>预计{savings < 0 ? "增加" : "减少"} {Math.abs(savings)}%<small>{forecastMethod}</small></>}</span>
             </div>
-            {isEncoding && <div className="forecast-metric encode-forecast"><Clock3 size={18} /><span><strong>{remainingTimeLabel}</strong><small>根据当前编码速度估算</small></span></div>}
+            {isEncoding && <div className="forecast-metric encode-forecast"><Clock3 size={17} /><span><strong>{remainingTimeLabel}</strong><small>预计剩余时间</small></span></div>}
           </section>
 
           <section className="queue-panel">
@@ -1139,7 +1277,7 @@ export default function App() {
                   </div>}
                 </div>
                 <button className="icon-only" aria-label="添加文件夹" title="添加文件夹" disabled={isImporting} onClick={() => importVideos(pickFolder)}><Folder size={17} /></button>
-                <button className="quiet-action danger" disabled={!queue.length || isImporting} onClick={clearQueue}><Trash2 size={16} />清空列表</button>
+                <button className="quiet-action danger" disabled={!queue.length || isImporting || isEncoding} onClick={clearQueue}><Trash2 size={16} />清空列表</button>
               </div>
               <SearchField value={filter} onChange={setFilter} placeholder="搜索文件" compact />
               <div className="queue-summary">共 {rows.length} 个文件 · {pendingCount ? `${pendingCount} 个待读取` : formatBytes(queue.reduce((sum, item) => sum + item.sizeBytes, 0))}</div>
@@ -1149,7 +1287,7 @@ export default function App() {
             <div
               className={`queue-body ${marquee ? "is-marquee-selecting" : ""}`}
               ref={queueBodyRef}
-              aria-busy={isImporting}
+              aria-busy={isImporting || merge.scanning}
               onPointerDown={beginMarquee}
               onPointerMove={moveMarquee}
               onPointerUp={endMarquee}
@@ -1171,16 +1309,25 @@ export default function App() {
                 }
                 const itemPreset = presetForItem(item, presets, activePreset);
                 const presetName = presetNameForItem(item, presets, activePreset, activePresetId);
-                const predicted = estimateOutputBytes(item, itemPreset);
+                const lossless = itemPreset?.codec === "copy";
+                const editSummary = mediaEditSummary(lossless ? copySource(item) : item);
+                const forecast = crfForecast.get(item);
+                const predicted = estimateOutputBytes(item, itemPreset, forecast?.bytes);
+                const estimateHint = forecast?.warning || (forecast?.sample
+                  ? `${forecast.sample.encoder} · 抽样 ${forecast.sample.samples} 段，共 ${forecast.sample.seconds.toFixed(1)} 秒。成片大小可能随内容变化。`
+                  : forecast ? "根据源素材、输出画幅、帧率和 CRF 快速估算。普通视频可在上方抽样预测。" : undefined);
                 const outputPath = item.output || (itemPreset ? previewOutput(item, itemPreset) : "");
                 return (
                   <article
-                    className={`media-row ${item.selected ? "is-selected" : ""}`}
+                    className={`media-row ${item.selected ? "is-selected" : ""} ${item.segments?.length ? "is-stacked" : ""}`}
                     key={item.source}
+                    data-guide-row={item.id}
+                    data-guide-source={item.customPreset ? undefined : item.presetId}
+                    data-guide-output={sameOutputSettings(itemPreset, activePreset) ? "true" : undefined}
                     data-source={item.source}
                     data-item-id={item.id}
                     tabIndex={0}
-                    title={isPanoramaMedia(item) ? "全景禁止裁切；双击编辑片段与 LUT，也可按 Enter 打开" : "双击编辑画幅、裁切、片段与 LUT；也可按 Enter 打开"}
+                    title={lossless ? "双击或按 Enter 截取片段，保留原音视频流" : isPanoramaMedia(item) ? "全景禁止裁切；双击编辑片段与 LUT，也可按 Enter 打开" : "双击编辑画幅、裁切、片段与 LUT；也可按 Enter 打开"}
                     onClick={(event) => handleRowClick(event, item.source, item.selected)}
                     onDoubleClick={(event) => {
                       if ((event.target as HTMLElement).closest("button, input, select, label, a")) return;
@@ -1195,9 +1342,14 @@ export default function App() {
                     onContextMenu={(event) => openContextMenu("media", item.id, event)}
                   >
                     {checkbox}
-                    <div className="media-identity">{item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 媒体缩略图`} draggable={false} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={19} /> : item.mediaKind === "audio" ? <Zap size={19} /> : <Film size={19} />}</span>}<span className="media-copy"><strong>{item.fileName}</strong><small>{item.mediaKind === "sequence" ? `${item.sequenceFrameCount} 帧 · ${formatDuration(item.duration)}` : item.mediaKind === "audio" ? `音频 · ${formatDuration(item.duration)}` : formatDuration(item.duration)}</small>{presetName && <span className="media-preset" title={`使用预设：${presetName}`}>预设：{presetName}</span>}<button className="path-link source-path" title={item.source} onClick={(event) => { event.stopPropagation(); revealItemPath(item.source); }}>{shortPath(item.source)}</button>{item.mediaKind === "sequence" && <button className="sequence-settings-button" onClick={(event) => { event.stopPropagation(); setSequenceDraft({ ...item }); }}><SlidersHorizontal size={12} />序列设置</button>}{item.mediaKind === "audio" && <label className="row-inline-control" title="音频素材输出视频时使用的画面模式" onClick={(event) => event.stopPropagation()}><span>画面</span><select value={item.audioVisual} onChange={(event) => updateAudioVisual(item.id, event.target.value as QueueItem["audioVisual"])}><option value="timecode">时间码</option><option value="black">纯黑</option><option value="white">纯白</option></select></label>}{item.mediaKind !== "audio" && item.audioTracks === 0 && <button className="audio-attach-control" title={item.externalAudio || "添加外接音频"} onClick={(event) => { event.stopPropagation(); chooseExternalAudio(item.id); }}>{item.externalAudio ? `已添加音频 · ${shortPath(item.externalAudio)}` : "无音轨 · 添加音频"}</button>}{item.externalAudio && item.mediaKind !== "audio" && <button className="audio-clear-control" aria-label="清除外接音频" title="清除外接音频" onClick={(event) => { event.stopPropagation(); clearExternalAudio(item.id); }}><X size={11} /></button>}</span></div>
-                    <div className="source-spec"><span>{item.width}×{item.height} · {item.fps}{item.mediaKind === "sequence" && item.sequencePixelAspect !== 1 ? ` · 像素 ${item.sequencePixelAspect.toFixed(2)}x` : ""}</span><span>{item.codec} · {item.mediaKind === "audio" ? "纯音频" : `${item.bitDepth || 8}-bit · 4:2:${item.chroma.slice(-1)}`} · {formatBytes(item.sizeBytes)}</span><span className="media-badges">{item.hasAlpha && <em>Alpha</em>}{item.exportAlphaMask && <em>Alpha 遮罩已启用</em>}{item.mediaKind === "audio" && <em>音频素材</em>}{item.mediaKind === "sequence" && <em>序列帧</em>}{item.hdrMode !== "sdr" && <em>{hdrLabel(item.hdrMode)}</em>}{isSuspectHdr(item) && <em className="suspect" title="源没有写色彩元数据，但宽色域 + 10-bit 提示它可能是 HLG / HDR。打开源信息确认后再按 HDR 编码。">HDR（未标注）</em>}{item.panoramaTagged && <em>自动识别</em>}{item.audioTracks > 1 && <em>{item.audioTracks} 音轨</em>}{item.subtitleTracks > 0 && <em>{item.subtitleTracks} 字幕</em>}{item.mediaKind !== "audio" && <button className={`panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={/\.insv$/i.test(item.source)} title={/\.insv$/i.test(item.source) ? "INSV 原片必须先进行全景拼接" : "点击切换全景状态"} onClick={(event) => { event.stopPropagation(); togglePanorama(item.id); }}>{item.isPanorama ? "全景视频" : "非全景视频"}</button>}</span>{item.hasAlpha && item.mediaKind !== "audio" && <label className="alpha-mask-control" title="从源 Alpha 通道生成独立黑白视频" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={item.exportAlphaMask} onChange={(event) => toggleAlphaMask(item.id, event.target.checked)} /><span>单独导出 Alpha 遮罩</span></label>}</div>
-                    <div className="output-spec"><strong>{itemPreset && compressionError(itemPreset) ? "检查压缩设置" : formatEstimatedBytes(predicted)}</strong><span>{itemPreset ? outputFormatLabel(itemPreset) : "未选择预设"}</span><span>{targetResolution(item, itemPreset)}</span>{itemPreset && ["crf", "target_size"].includes(itemPreset.bitrateMode) && compressionSummary(itemPreset) && <span>{compressionSummary(itemPreset)}</span>}{mediaEditSummary(item) && <span className="item-edit-summary" title={mediaEditSummary(item)}>{mediaEditSummary(item)}</span>}</div>
+                    <div className="media-identity">{item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 媒体缩略图`} draggable={false} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={19} /> : item.mediaKind === "audio" ? <Zap size={19} /> : <Film size={19} />}</span>}<span className="media-copy"><strong title={item.fileName}>{item.fileName}</strong><small>{item.segments?.length ? <button className="stack-count" title="查看合并顺序和接缝" onClick={(event) => { event.stopPropagation(); openMediaInfo(item); }}>{item.segments.length} 段合并</button> : null}{item.mediaKind === "sequence" ? `${item.sequenceFrameCount} 帧 · ${formatDuration(item.duration)}` : item.mediaKind === "audio" ? `音频 · ${formatDuration(item.duration)}` : formatDuration(item.duration)}</small>{presetName && <span className="media-preset" title={`使用预设：${presetName}`}>预设：{presetName}</span>}<button className="path-link source-path" title={item.source} onClick={(event) => { event.stopPropagation(); revealItemPath(item.source); }}>{shortPath(item.source)}</button>{item.mediaKind === "sequence" && <button className="sequence-settings-button" onClick={(event) => { event.stopPropagation(); setSequenceDraft({ ...item }); }}><SlidersHorizontal size={12} />序列设置</button>}{!lossless && item.mediaKind === "audio" && <label className="row-inline-control" title="音频素材输出视频时使用的画面模式" onClick={(event) => event.stopPropagation()}><span>画面</span><select value={item.audioVisual} onChange={(event) => updateAudioVisual(item.id, event.target.value as QueueItem["audioVisual"])}><option value="timecode">时间码</option><option value="black">纯黑</option><option value="white">纯白</option></select></label>}{!lossless && item.mediaKind !== "audio" && item.audioTracks === 0 && <button className="audio-attach-control" title={item.externalAudio || "添加外接音频"} onClick={(event) => { event.stopPropagation(); chooseExternalAudio(item.id); }}>{item.externalAudio ? `已添加音频 · ${shortPath(item.externalAudio)}` : "无音轨 · 添加音频"}</button>}{!lossless && item.externalAudio && item.mediaKind !== "audio" && <button className="audio-clear-control" aria-label="清除外接音频" title="清除外接音频" onClick={(event) => { event.stopPropagation(); clearExternalAudio(item.id); }}><X size={11} /></button>}</span></div>
+                    <div className="source-spec"><span>{item.width}×{item.height} · {item.fps}{item.mediaKind === "sequence" && item.sequencePixelAspect !== 1 ? ` · 像素 ${item.sequencePixelAspect.toFixed(2)}x` : ""}</span><span>{item.codec} · {item.mediaKind === "audio" ? "纯音频" : `${item.bitDepth || 8}-bit · 4:2:${item.chroma.slice(-1)}`} · {formatBytes(item.sizeBytes)}</span><span className="media-badges">{item.hasAlpha && <em>Alpha</em>}{!lossless && item.exportAlphaMask && <em>Alpha 遮罩已启用</em>}{item.mediaKind === "audio" && <em>音频素材</em>}{item.mediaKind === "sequence" && <em>序列帧</em>}{item.hdrMode !== "sdr" && <em>{hdrLabel(item.hdrMode)}</em>}{isSuspectHdr(item) && <em className="suspect" title="源没有写色彩元数据，但宽色域 + 10-bit 提示它可能是 HLG / HDR。打开源信息确认后再按 HDR 编码。">HDR（未标注）</em>}{item.panoramaTagged && <em>自动识别</em>}{item.audioTracks > 1 && <em>{item.audioTracks} 音轨</em>}{item.subtitleTracks > 0 && <em>{item.subtitleTracks} 字幕</em>}{item.mediaKind !== "audio" && <button className={`panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={lossless || /\.insv$/i.test(item.source)} title={lossless ? "无损编辑保留源画面" : /\.insv$/i.test(item.source) ? "INSV 原片必须先进行全景拼接" : "点击切换全景状态"} onClick={(event) => { event.stopPropagation(); togglePanorama(item.id); }}>{item.isPanorama ? "全景视频" : "非全景视频"}</button>}</span>{!lossless && item.hasAlpha && item.mediaKind !== "audio" && <label className="alpha-mask-control" title="从源 Alpha 通道生成独立黑白视频" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={item.exportAlphaMask} onChange={(event) => toggleAlphaMask(item.id, event.target.checked)} /><span>单独导出 Alpha 遮罩</span></label>}</div>
+                    <div className="output-spec" title={estimateHint}>
+                      <strong>{itemPreset && compressionError(itemPreset) ? "检查压缩设置" : forecast?.bytes === null && !forecast.pending ? "暂无法估算" : formatEstimatedBytes(predicted, !!forecast)}</strong>
+                      <span>{itemPreset ? outputFormatLabel(itemPreset) : "未选择预设"}</span><span>{targetResolution(item, itemPreset)}</span>
+                      {itemPreset && ["crf", "target_size"].includes(itemPreset.bitrateMode) && compressionSummary(itemPreset) && <span>{compressionSummary(itemPreset)}{forecast?.sample ? " · 已抽样" : forecast ? " · 快估" : ""}</span>}
+                      {editSummary && <span className="item-edit-summary" title={editSummary}>{editSummary}</span>}
+                    </div>
                     <StatusCell item={item} outputPath={outputPath} onRevealPath={revealItemPath} />
                     <button className="row-disclosure" aria-label={`查看 ${item.fileName} 详情`} onClick={(event) => { event.stopPropagation(); openMediaInfo(item); }}><ChevronRight size={19} /></button>
                   </article>
@@ -1210,16 +1362,36 @@ export default function App() {
             {isImporting && !rows.length && <div className="import-loading" role="status" aria-live="polite"><LoaderCircle className="loading-spinner" size={28} /><strong>正在载入媒体</strong><span>{importDescription}</span></div>}
             <footer className="queue-footer">
               <label className="select-all" title="支持 Shift 连选、Ctrl/Cmd 多选和拖拽框选"><input type="checkbox" checked={rows.length > 0 && selectedCount === rows.length} onChange={(event) => { const selected = event.target.checked; changeSelection(() => selected); }} />已选择 {selectedCount} / {rows.length} 个文件</label>
-              <div><span>总大小：{selectedPending ? "读取中" : formatBytes(totalSourceSize)}</span><strong>预计输出：{selectedPending ? "待估算" : totalEstimateLabel}{!selectedPending && totalEstimatedSize !== null && !hasCompressionErrors && savings > 0 && ` (-${savings}%)`}</strong></div>
+              <button type="button" className={`adaptive-toggle merge-toggle ${merge.enabled ? "is-on" : ""}`}
+                role="switch" aria-label="合并零散相关素材" aria-checked={merge.enabled}
+                disabled={isEncoding || isImporting} onClick={merge.toggle}
+                title={merge.scanning ? "正在比对首尾帧，点击可取消" : "按拍摄顺序和首尾帧识别连续视频。关闭可还原为独立素材。"}>
+                {merge.scanning && <LoaderCircle className="loading-spinner" size={14} />}
+                <span aria-live="polite">{merge.scanning ? "正在比对首尾帧" : "合并零散相关素材"}</span>
+                <span className="adaptive-toggle-track" aria-hidden="true"><span /></span>
+              </button>
+              <div><span>总大小：{selectedPending ? "读取中" : formatBytes(totalSourceSize)}</span><strong>预计输出：{selectedPending ? "待估算" : totalEstimateLabel}{!selectedPending && totalEstimatedSize !== null && !hasCompressionErrors && savings !== 0 && ` (${savings > 0 ? "-" : "+"}${Math.abs(savings)}%)`}</strong></div>
             </footer>
           </section>
 
         </section>
 
         <aside className="settings-panel" aria-label="当前任务输出设置">
-          <div className="settings-heading"><span><h2>输出设置</h2><small>用于当前选中的媒体</small></span><button className="quiet-action" onClick={createPreset}><Plus size={15} />存为预设</button></div>
+          <div className="settings-heading" data-guide-settings="true">
+            <span><h2>输出设置</h2><small>{mixedPresets ? "多种设置 · 更改将应用到所选媒体" : selectedCount ? "用于当前选中的媒体" : "用于新添加的媒体"}</small></span>
+            <div className="output-preset-actions">
+              {activePreset && overwriteTarget && <button className="quiet-action" aria-haspopup="dialog"
+                title={`用当前输出设置覆盖“${overwriteTarget.name}”`}
+                onClick={() => setOverwrite({ target: overwriteTarget, draft: activePreset })}>
+                <Save size={14} />覆盖原预设
+              </button>}
+              <button className="quiet-action" onClick={createPreset}>
+                {overwriteTarget ? "另存为新预设" : <><Plus size={15} />存为预设</>}
+              </button>
+            </div>
+          </div>
           <div className="current-preset">
-            <Setting label="应用预设"><select value={activePresetId} onChange={(event) => choosePreset(event.target.value)}>{!activePresetId && <option value="">自定义设置</option>}{presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></Setting>
+            <Setting label="应用预设"><select value={activePresetId} onChange={(event) => choosePreset(event.target.value)}>{!activePresetId && <option value="">{overwriteTarget ? `自定义 · 基于“${overwriteTarget.name}”` : "自定义设置"}</option>}{presets.map((preset) => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></Setting>
             {activePreset && <small className="current-output-summary" title={presetSummary(activePreset)}>{presetSummary(activePreset)}</small>}
           </div>
           {activePreset && <OutputSettings preset={activePreset} platform={platform} onChange={updateActivePreset} onChooseLut={chooseLut} onChooseOutput={chooseOutputFolder} />}
@@ -1228,6 +1400,7 @@ export default function App() {
             <div className="space-check"><ShieldCheck size={14} /><span>{activePreset?.keepTimes ? "保留原始时间 · " : ""}自动检查空间与重名</span></div>
           </div>
         </aside>
+        <AssociationGuides />
       </section>
 
       <footer className="action-bar">
@@ -1241,16 +1414,19 @@ export default function App() {
         <div className="details-control" ref={detailsControlRef}>
           <button className="review-button" ref={detailsButtonRef} aria-haspopup="dialog" aria-expanded={detailsOpen} aria-controls={detailsOpen ? "task-details" : undefined} onClick={() => setDetailsOpen((open) => !open)}>查看详情<ChevronDown size={16} /></button>
           {detailsOpen && <section id="task-details" className="details-popover" role="dialog" aria-modal="false" aria-labelledby="task-details-title">
-            <header><h2 id="task-details-title">{isEncoding ? "正在压缩" : completedCount ? "最近一次任务" : "任务详情"}</h2><button className="icon-only" aria-label="关闭任务详情" onClick={() => { setDetailsOpen(false); detailsButtonRef.current?.focus(); }}><X size={16} /></button></header>
-            <div className="details-counts" aria-live="polite"><span>完成 <strong>{completedCount}</strong></span><span>失败 <strong>{failedCount}</strong></span><span>总计 <strong>{rows.length}</strong></span></div>
+            <header><h2 id="task-details-title">{isEncoding ? "正在处理" : completedCount ? "最近一次任务" : "任务详情"}</h2><button className="icon-only" aria-label="关闭任务详情" onClick={() => { setDetailsOpen(false); detailsButtonRef.current?.focus(); }}><X size={16} /></button></header>
+            <div className="details-counts" aria-live="polite"><span>完成 <strong>{completedCount}</strong></span><span>失败 <strong>{failedCount}</strong></span><span>总计 <strong>{isEncoding ? activeIds.size : rows.length}</strong></span></div>
             {lastError && <p className="details-error">{lastError}</p>}
             <h3>运行日志</h3>
             <ul className="details-log" aria-label="运行日志">{log.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul>
           </section>}
         </div>
-        {isEncoding && <button className="cancel-button" onClick={cancelCurrentEncoding}><Square size={15} />取消任务</button>}
-        <button className="encode-button" disabled={isImporting || isEncoding || !selectedItems.length || !toolStatus.ok} onClick={encodeSelected}><Play size={20} />{isEncoding ? "正在压缩" : completedCount ? "再次压缩" : "开始压缩"}</button>
+        {isEncoding && <button className="cancel-button" disabled={starting || stopping} onClick={cancelCurrentEncoding}><Square size={15} />{starting ? "正在预检" : stopping ? "正在取消" : "取消任务"}</button>}
+        <button className="encode-button" disabled={isImporting || merge.scanning || isEncoding || !selectedItems.length || !toolStatus.ok} onClick={encodeSelected}><Play size={20} />{losslessOnly ? isEncoding ? "正在导出" : "无损导出" : isEncoding ? "正在压缩" : completedCount ? "再次压缩" : "开始压缩"}</button>
       </footer>
+
+      {overwrite && <OverwritePresetDialog target={overwrite.target} draft={overwrite.draft}
+        onClose={() => setOverwrite(undefined)} onConfirm={overwriteOriginal} />}
 
       {presetEditorOpen && presetDraft && <PresetEditor
         draft={presetDraft}
@@ -1290,6 +1466,7 @@ export default function App() {
               <button role="menuitem" onClick={() => { choosePreset(preset.id); setContextMenu(undefined); }}>应用</button>
               <button role="menuitem" onClick={() => { editPreset(preset); setContextMenu(undefined); }}>编辑</button>
               <button role="menuitem" onClick={() => copyPreset(preset)}>复制</button>
+              <PresetMoveMenu preset={preset} presets={presets} order={presetOrder} close={() => setContextMenu(undefined)} />
               <button role="menuitem" className="danger" onClick={() => { setContextMenu(undefined); deleteSavedPreset(preset); }}>删除</button>
             </>;
           })() : (() => {
@@ -1334,15 +1511,17 @@ export default function App() {
         const item = queue.find((entry) => entry.id === mediaInfoItemId);
         if (!item) return null;
         const itemPreset = presetForItem(item, presets, activePreset);
-        return <MediaInfoModal item={item} presetName={presetNameForItem(item, presets, activePreset, activePresetId)} outputPath={item.output || (itemPreset ? previewOutput(item, itemPreset) : "")} onClose={() => setMediaInfoItemId("")} onTogglePanorama={() => togglePanorama(item.id)} onSourceColorChange={(choice) => setSourceColorOverride(item.id, choice)} onRevealSource={() => revealItemPath(item.source)} onRevealOutput={(path) => revealItemPath(path)} />;
+        return <MediaInfoModal item={itemPreset?.codec === "copy" ? copySource(item) : item} lossless={itemPreset?.codec === "copy"} presetName={presetNameForItem(item, presets, activePreset, activePresetId)} outputPath={item.output || (itemPreset ? previewOutput(item, itemPreset) : "")} onClose={() => setMediaInfoItemId("")} onTogglePanorama={() => togglePanorama(item.id)} onSourceColorChange={(choice) => setSourceColorOverride(item.id, choice)} onRevealSource={() => revealItemPath(item.source)} onRevealOutput={(path) => revealItemPath(path)} />;
       })()}
 
       {helpOpen && <Modal title="使用帮助" onClose={() => setHelpOpen(false)} footer={<button className="primary-button" onClick={() => setHelpOpen(false)}>知道了</button>}>
         <div className="help-steps">
           <div><span>1</span><p><strong>添加媒体</strong><small>可选择视频、导入文件夹，或把文件直接拖入队列。</small></p></div>
-          <div><span>2</span><p><strong>设置当前任务</strong><small>右侧参数只影响当前选中文件；需要长期复用时，再“另存为预设”。</small></p></div>
-          <div><span>3</span><p><strong>管理我的预设</strong><small>左侧预设可应用、独立编辑和删除，整个抽屉也可以折叠。</small></p></div>
-          <div><span>4</span><p><strong>开始压缩</strong><small>任务启动时检查输出目录与可用空间，输出重名时自动编号。</small></p></div>
+          <div><span>2</span><p><strong>设置当前任务</strong><small>右侧连线标出设置相同的素材。直接调整参数只影响勾选项。修改已有预设后可另存，也可二次确认后覆盖原预设。</small></p></div>
+          <div><span>3</span><p><strong>管理我的预设</strong><small>拖动预设调整顺序或移入其他分组。也可以按 Alt + ↑/↓ 排序，同时按住 Shift 跨组移动。</small></p></div>
+          <div><span>4</span><p><strong>合并连续分段</strong><small>打开列表底部的合并开关，选择状态和输出设置相同的连续原片会堆叠。点击段数查看顺序，关闭开关可拆分。</small></p></div>
+          <div><span>5</span><p><strong>定位和截取</strong><small>双击素材进入编辑器。双击当前时间码输入跳转位置。可切换时间或帧数，首帧为 0，出点帧不计入片段。</small></p></div>
+          <div><span>6</span><p><strong>无损编辑与导出</strong><small>选择“无损编辑”直接复制音视频流，实际入点受关键帧影响。导出时检查空间，重名自动编号。</small></p></div>
         </div>
         <div className="help-note"><ShieldCheck size={17} /><span>选择“原视频参数”时，会针对队列中的每个视频分别继承其色深和色度采样。</span></div>
       </Modal>}
@@ -1397,6 +1576,35 @@ function Modal({ title, children, footer, onClose }: { title: string; children: 
   </dialog>;
 }
 
+function OverwritePresetDialog({ target, draft, onClose, onConfirm }: {
+  target: Preset;
+  draft: Preset;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const validation = compressionError(draft);
+  async function confirm() {
+    if (saving || validation) return;
+    setSaving(true);
+    setError("");
+    try { await onConfirm(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    finally { setSaving(false); }
+  }
+  return <Modal title="覆盖原预设" onClose={() => { if (!saving) onClose(); }} footer={<>
+    <button className="secondary-button" data-initial-focus disabled={saving} onClick={onClose}>取消</button>
+    <button className="primary-button" disabled={saving || Boolean(validation)} onClick={confirm}>{saving ? "正在保存…" : "确认覆盖"}</button>
+  </>}>
+    <div className="preset-overwrite">
+      <p>确认用当前输出设置覆盖“<strong>{target.name}</strong>”？</p>
+      <small>名称、分组和列表位置保持不变。仍关联此预设的素材将同步更新，已开始的批次不受影响。</small>
+      {(validation || error) && <p className="field-error" role="alert">{validation || error}</p>}
+    </div>
+  </Modal>;
+}
+
 function PresetEditor({ draft, platform, onChange, onChooseLut, onChooseOutput, onClose, onSave }: {
   draft: Preset;
   platform: PlatformInfo;
@@ -1427,8 +1635,9 @@ function SearchField({ value, onChange, placeholder, compact = false }: { value:
   return <label className={`search-field ${compact ? "compact" : ""}`}><Search size={15} /><input id={compact ? "queue-search" : undefined} aria-label={placeholder} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} /></label>;
 }
 
-function MediaInfoModal({ item, presetName, outputPath, onClose, onTogglePanorama, onSourceColorChange, onRevealSource, onRevealOutput }: {
+function MediaInfoModal({ item, lossless, presetName, outputPath, onClose, onTogglePanorama, onSourceColorChange, onRevealSource, onRevealOutput }: {
   item: QueueItem;
+  lossless: boolean;
   presetName: string;
   outputPath: string;
   onClose: () => void;
@@ -1445,6 +1654,17 @@ function MediaInfoModal({ item, presetName, outputPath, onClose, onTogglePanoram
       {item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 缩略图`} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={26} /> : item.mediaKind === "audio" ? <Zap size={26} /> : <Film size={26} />}</span>}
       <div><strong>{item.fileName}</strong><small>{mediaType} · {item.status} · 进度 {item.progress}%</small><button className="path-link info-path" title={item.source} onClick={onRevealSource}>{item.source}</button></div>
     </div>
+    {item.segments?.length && <div className="media-info-section">
+      <h3>合并顺序 · {item.segments.length} 段</h3>
+      <ol className="segment-list">{item.segments.map((part) => {
+        const end = part.trimEnd || part.duration;
+        const overlap = part.duration - end;
+        return <li key={part.source}>
+          <button className="path-link" title={part.source} onClick={() => onRevealOutput(part.source)}>{part.source.split(/[\\/]/).pop()}</button>
+          <span>{formatDuration(end - part.trimStart)}{overlap > 0 && ` · 去重 ${Number(overlap.toFixed(3))} 秒`}</span>
+        </li>;
+      })}</ol>
+    </div>}
     <div className="media-info-grid">
       <InfoField label="文件名" value={item.fileName} />
       <InfoField label="媒体类型" value={mediaType} />
@@ -1469,23 +1689,23 @@ function MediaInfoModal({ item, presetName, outputPath, onClose, onTogglePanoram
       <InfoField label="自动识别" value={item.panoramaTagged ? "已识别全景元数据" : "未检测到标准全景标记"} />
       <InfoField label="当前状态" value={`${item.status} · ${item.progress}%`} />
       <InfoField label="预设" value={presetName || "未设置预设"} />
-      <InfoField label="音频画面" value={item.mediaKind === "audio" ? audioVisualLabel(item.audioVisual) : "不适用"} />
+      <InfoField label="音频画面" value={!lossless && item.mediaKind === "audio" ? audioVisualLabel(item.audioVisual) : "不适用"} />
       <InfoField label="外接音频" value={item.externalAudio || "未添加"} />
       <InfoField label="Alpha 遮罩" value={item.hasAlpha ? (item.exportAlphaMask ? "已启用独立导出" : "未启用") : "无 Alpha 通道"} />
     </div>
     {item.mediaKind === "video" && <div className="media-info-section"><h3>源色彩解释</h3>
       <div className="info-color-choice">
         <span>按什么色彩解释源像素</span>
-        <select value={item.sourceColorOverride || "auto"} onChange={(event) => onSourceColorChange(event.target.value as SourceColorChoice)}>
+        <select disabled={lossless} value={item.sourceColorOverride || "auto"} onChange={(event) => onSourceColorChange(event.target.value as SourceColorChoice)}>
           <option value="auto">自动（{hdrSignalLabel(item.hdrSignal)}）</option>
           <option value="sdr">按 {SOURCE_COLOR_LABELS.sdr}</option>
           <option value="hlg">按 {SOURCE_COLOR_LABELS.hlg}</option>
           <option value="hdr10">按 {SOURCE_COLOR_LABELS.hdr10}</option>
         </select>
-        <small>{sourceColorHint(item)}</small>
+        <small>{lossless ? "无损编辑保留源色彩" : sourceColorHint(item)}</small>
       </div>
     </div>}
-    <div className="media-info-section"><h3>全景与输出</h3>{item.mediaKind !== "audio" && <div className="media-info-actions"><button className={`panorama-toggle info-panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={/\.insv$/i.test(item.source)} onClick={onTogglePanorama}>{item.isPanorama ? "全景视频" : "非全景视频"}</button><small>{item.panoramaTagged ? "状态来自自动识别，也可以手动切换" : "可手动切换全景标记"}</small></div>}<button className="path-link info-output-path" title={outputPath || "未设置输出路径"} disabled={!outputPath} onClick={() => outputPath && onRevealOutput(outputPath)}>{outputPath || "未设置输出路径"}</button>{item.alphaOutput && <button className="path-link info-output-path alpha-output-path" title={item.alphaOutput} onClick={() => onRevealOutput(item.alphaOutput)}>Alpha 输出：{item.alphaOutput}</button>}</div>
+    <div className="media-info-section"><h3>全景与输出</h3>{item.mediaKind !== "audio" && <div className="media-info-actions"><button className={`panorama-toggle info-panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={lossless || /\.insv$/i.test(item.source)} onClick={onTogglePanorama}>{item.isPanorama ? "全景视频" : "非全景视频"}</button><small>{lossless ? "无损编辑保留源画面" : item.panoramaTagged ? "状态来自自动识别，也可以手动切换" : "可手动切换全景标记"}</small></div>}<button className="path-link info-output-path" title={outputPath || "未设置输出路径"} disabled={!outputPath} onClick={() => outputPath && onRevealOutput(outputPath)}>{outputPath || "未设置输出路径"}</button>{item.alphaOutput && <button className="path-link info-output-path alpha-output-path" title={item.alphaOutput} onClick={() => onRevealOutput(item.alphaOutput)}>Alpha 输出：{item.alphaOutput}</button>}</div>
     {item.mediaKind === "sequence" && <div className="media-info-section"><h3>序列信息</h3><div className="media-info-grid compact"><InfoField label="序列模式" value={item.sequencePattern || "未知"} /><InfoField label="起始帧号" value={String(item.sequenceStartNumber)} /><InfoField label="帧数" value={String(item.sequenceFrameCount)} /><InfoField label="序列帧率" value={`${item.sequenceFps} fps`} /><InfoField label="像素宽幅" value={`${item.sequencePixelAspect}x`} /></div></div>}
   </Modal>;
 }
@@ -1503,7 +1723,7 @@ function StatusCell({ item, outputPath, onRevealPath }: { item: QueueItem; outpu
   const failed = item.status.includes("失败");
   const complete = item.status.includes("完成");
   const cancelled = !cancelling && item.status.includes("取消");
-  const active = !cancelling && (item.status.includes("编码") || item.status.includes("排队") || item.status.includes("Alpha"));
+  const active = !cancelling && (item.status.includes("拼接") || item.status.includes("复制") || item.status.includes("编码") || item.status.includes("排队") || item.status.includes("Alpha"));
   const timePreserved = item.status.includes("原始时间");
   const stateClass = failed ? "failed" : complete ? "complete" : cancelled ? "cancelled" : cancelling ? "cancelling" : active ? "active" : "ready";
   return <div className={`status-cell ${stateClass}`}>
@@ -1528,12 +1748,18 @@ function intersects(a: { left: number; right: number; top: number; bottom: numbe
   return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
 }
 
+function copySource(item: QueueItem): QueueItem {
+  return { ...item, edits: item.edits && trimOnlyEdits(item.edits), externalAudio: "", exportAlphaMask: false, sourceColorOverride: "auto" };
+}
+
 function presetForItem(item: QueueItem, presets: Preset[], fallback?: Preset) {
+  if (item.customPreset) return item.customPreset;
   if (fallback && item.presetId === fallback.id) return fallback;
   return presets.find((preset) => preset.id === item.presetId) ?? fallback;
 }
 
 function presetNameForItem(item: QueueItem, presets: Preset[], fallback?: Preset, activePresetId = "") {
+  if (item.customPreset) return "自定义设置";
   const preset = presetForItem(item, presets, fallback);
   if (!preset) return "";
   if (preset === fallback && preset.id !== activePresetId) {
@@ -1543,11 +1769,18 @@ function presetNameForItem(item: QueueItem, presets: Preset[], fallback?: Preset
   return preset.name;
 }
 
-function estimateOutputBytes(item: QueueItem, preset?: Preset): number | null {
+function estimateOutputBytes(item: QueueItem, preset?: Preset, crfBytes?: number | null): number | null {
   const duration = editedDuration(item);
-  if (!preset || !duration) return 0;
+  if (!preset) return 0;
+  if (!duration) return preset.bitrateMode === "crf" && preset.codec !== "copy" ? null : 0;
   const durationRatio = item.duration > 0 ? duration / item.duration : 1;
-  const outputContainer = preset.outputContainer === "source" && item.mediaKind === "audio" ? "mp4" : preset.outputContainer;
+  if (preset.codec === "copy") {
+    const bytes = item.segments?.length ? item.segments.reduce((sum, part) =>
+      sum + part.sizeBytes * ((part.trimEnd || part.duration) - part.trimStart) / Math.max(0.001, part.duration), 0
+    ) : item.sizeBytes;
+    return bytes * durationRatio;
+  }
+  const outputContainer = outputExtension(preset, item);
   if (outputContainer === "wav") {
     const bytesPerSample = preset.wavEncoding === "float32" ? 4 : preset.wavEncoding === "pcm24" ? 3 : 2;
     // Approximate using 48 kHz stereo; actual sample rate/channels follow the source.
@@ -1561,7 +1794,8 @@ function estimateOutputBytes(item: QueueItem, preset?: Preset): number | null {
     const value = Math.max(item.sizeBytes * durationRatio, duration * 100_000_000 / 8);
     return item.exportAlphaMask && item.hasAlpha ? value * 1.3 : value;
   }
-  if (compressionError(preset) || preset.bitrateMode === "crf") return null;
+  if (compressionError(preset)) return null;
+  if (preset.bitrateMode === "crf") return crfBytes ?? null;
   if (preset.bitrateMode === "target_size") {
     const mainBytes = preset.targetSizeMb * 1_000_000;
     // The target applies to the main file; a separately encoded Alpha matte needs its own budget.
@@ -1582,11 +1816,13 @@ function estimateOutputBytes(item: QueueItem, preset?: Preset): number | null {
   return item.exportAlphaMask && item.hasAlpha ? value * 1.3 : value;
 }
 
-function formatEstimatedBytes(size: number | null) {
-  return size === null ? "由画质决定" : formatBytes(size);
+function formatEstimatedBytes(size: number | null, approximate = false) {
+  if (size === null) return "估算中…";
+  return approximate ? `约 ${formatBytes(size)}` : formatBytes(size);
 }
 
 function targetResolution(item: QueueItem, preset?: Preset) {
+  if (preset?.codec === "copy") return item.mediaKind === "audio" ? "仅音频" : `${item.width}×${item.height}`;
   if (preset && ["mp3", "m4a", "wav"].includes(preset.outputContainer)) return "仅音频";
   const width = item.edits?.canvasWidth || item.edits?.crop?.width || item.width;
   const height = item.edits?.canvasHeight || item.edits?.crop?.height || item.height;
@@ -1604,6 +1840,7 @@ function editedDuration(item?: QueueItem) {
 }
 
 function outputFormatLabel(preset: Preset) {
+  if (preset.codec === "copy") return codecLabels.copy;
   if (preset.outputContainer === "mp3") return "MP3 · 320 kbps";
   if (preset.outputContainer === "m4a") return "M4A · AAC 320 kbps";
   if (preset.outputContainer === "wav") return `WAV · ${preset.wavEncoding === "float32" ? "32-bit Float" : preset.wavEncoding === "pcm24" ? "24-bit PCM" : "16-bit PCM"}`;
@@ -1694,10 +1931,7 @@ function previewOutput(item: QueueItem, preset: Preset) {
     ? sequenceBaseName(rawStem)
     : rawStem;
   const name = preset.namingMode === "original" ? stem : `${preset.prefix}${stem}${preset.suffix}`;
-  const sourceExtension = hasExtension ? fileName.slice(dot).toLowerCase() : "";
-  const extension = preset.outputContainer === "source"
-    ? sourceExtension === ".insv" ? (preset.codec === "prores" ? ".mov" : ".mp4") : item.mediaKind === "sequence" || item.mediaKind === "audio" ? ".mp4" : sourceExtension || (preset.codec === "prores" ? ".mov" : ".mp4")
-    : `.${preset.outputContainer}`;
+  const extension = `.${outputExtension(preset, item)}`;
   const outputDirectory = preset.outputMode === "single_folder" && preset.outputDir
     ? preset.outputDir
     : preset.outputMode === "in_place"

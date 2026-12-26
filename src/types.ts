@@ -1,8 +1,8 @@
-export type Codec = "h265" | "h264" | "av1" | "prores";
+export type Codec = "h265" | "h264" | "av1" | "prores" | "copy";
 export type Hardware = "auto" | "cuda" | "metal" | "cpu";
 export type OutputMode = "single_folder" | "in_place" | "subfolder";
 export type NamingMode = "original" | "suffix_prefix";
-export type OutputContainer = "source" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "m4a" | "wav" | "mp3";
+export type OutputContainer = "recommended" | "source" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "m4a" | "wav" | "mp3";
 export type ResolutionMode = "source" | "short_edge" | "scale_percent" | "custom";
 export type FpsMode = "source" | "preset" | "custom";
 export type HdrMode = "source" | "sdr" | "hlg" | "hdr10" | "dolby_vision";
@@ -42,8 +42,14 @@ export interface PanoramaPreferences {
   denoise: boolean;
 }
 
+export type PresetGroupId = "common" | "hdr" | "editing";
+
 export interface Preset {
+  /** Empty or absent keeps the original automatic classification. */
+  groupId?: PresetGroupId | "";
   id: string;
+  /** In-memory origin of a custom inspector draft. Never saved to the preset library. */
+  basePresetId?: string;
   name: string;
   codec: Codec;
   resolutionMode: ResolutionMode;
@@ -99,9 +105,21 @@ export interface MediaEdits {
   lutIntensity: number;
 }
 
+export interface MediaSegment {
+  source: string;
+  duration: number;
+  sizeBytes: number;
+  trimStart: number;
+  trimEnd: number;
+}
+
 export interface QueueItem {
   id: string;
   source: string;
+  /** Ordered inputs on a shared timeline. Original rows stay in the UI only. */
+  segments?: MediaSegment[];
+  members?: QueueItem[];
+  customPreset?: Preset;
   fileName: string;
   codec: string;
   width: number;
@@ -167,6 +185,7 @@ export interface EncodeJob {
 }
 
 export interface EncodeProgress {
+  sessionId: string;
   itemId: string;
   progress: number;
   status: string;

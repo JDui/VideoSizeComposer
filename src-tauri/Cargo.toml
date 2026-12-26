@@ -1,6 +1,7 @@
 [package]
 name = "videosize-composer"
-version = "2026.12.7"
+default-run = "videosize-composer"
+version = "2027.1.2"
 description = "Cross-platform video compression tool"
 authors = ["VideoSize Composer"]
 edition = "2021"
@@ -17,6 +18,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 dirs = "5"
 filetime = "0.2"
 fs2 = "0.4"

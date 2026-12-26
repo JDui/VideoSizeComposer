@@ -3,10 +3,10 @@ import editorDemoFrame from "../assets/editor-demo-frame.jpg";
 import { defaultTheme, normalizeTheme } from "./theme";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { AppPreferences, EncodeJob, EncodeProgress, Insta360SdkStatus, PlatformInfo, Preset, QueueItem, ToolStatus } from "./types";
+import type { AppPreferences, EncodeJob, EncodeProgress, Insta360SdkStatus, PlatformInfo, Preset, PresetGroupId, QueueItem, ToolStatus } from "./types";
 
 export const isTauriRuntime = "__TAURI_INTERNALS__" in window;
-const browserPresetsKey = "videosize-composer.presets.v1";
+const browserPresetsKey = "videosize-composer.presets.v3";
 const preferencesKey = "videosize-composer.preferences.v1";
 
 export const defaultPreferences: AppPreferences = {
@@ -61,13 +61,23 @@ export async function openInsta360SdkDownload(): Promise<void> {
 export async function loadPresets(): Promise<Preset[]> {
   if (!isTauriRuntime) {
     const stored = localStorage.getItem(browserPresetsKey);
-    if (!stored) {
-      const defaults = demoPresets();
-      localStorage.setItem(browserPresetsKey, JSON.stringify(defaults));
-      return defaults;
-    }
     try {
-      return (JSON.parse(stored) as Partial<Preset>[]).map(normalizePreset);
+      if (stored) return (JSON.parse(stored) as Partial<Preset>[]).map(normalizePreset);
+      const v2 = localStorage.getItem("videosize-composer.presets.v2");
+      const legacy = v2 ?? localStorage.getItem("videosize-composer.presets.v1");
+      const defaults = demoPresets();
+      const items = legacy ? (JSON.parse(legacy) as Partial<Preset>[]).map((entry) => {
+        if (v2 !== null || entry.id === "h265-crf-23") return normalizePreset(entry);
+        const builtIn = defaults.some((preset) => preset.id === entry.id && preset.codec === entry.codec)
+          || (entry.id === "prores-422-hq" && entry.codec === "prores");
+        const oldDefault = entry.outputContainer === "source" || (entry.codec === "prores" && entry.outputContainer === "mov");
+        return normalizePreset(builtIn && oldDefault ? { ...entry, outputContainer: "recommended" } : entry);
+      }) : defaults;
+      if (items.length && !items.some((item) => item.id === "h265-crf-23")) {
+        items.unshift(defaultCrfPreset(items.find((item) => item.id === "h265-source-30")));
+      }
+      localStorage.setItem(browserPresetsKey, JSON.stringify(items));
+      return items;
     } catch {
       return demoPresets();
     }
@@ -85,6 +95,25 @@ export async function savePreset(preset: Preset): Promise<Preset[]> {
   }
   const presets = await invoke<Preset[]>("save_preset", { preset: normalizePreset(preset) });
   return presets.map(normalizePreset);
+}
+
+export function presetGroup(preset: Preset): PresetGroupId {
+  if (preset.groupId) return preset.groupId;
+  if (preset.codec === "prores" || preset.codec === "copy") return "editing";
+  return ["hlg", "hdr10", "dolby_vision"].includes(preset.hdrMode) ? "hdr" : "common";
+}
+
+export async function reorderPresets(presets: Preset[]): Promise<Preset[]> {
+  const order = presets.map(({ id, groupId }) => ({ id, groupId: groupId ?? ("" as const) }));
+  if (isTauriRuntime) return (await invoke<Preset[]>("reorder_presets", { order })).map(normalizePreset);
+  const current = new Map((await loadPresets()).map((preset) => [preset.id, preset]));
+  if (current.size !== order.length || new Set(order.map(({ id }) => id)).size !== order.length
+      || order.some(({ id }) => !current.has(id))) {
+    throw new Error("预设库已更改，请刷新后重新排序");
+  }
+  const next = order.map(({ id, groupId }) => normalizePreset({ ...current.get(id), groupId }));
+  localStorage.setItem(browserPresetsKey, JSON.stringify(next));
+  return next;
 }
 
 export async function deletePreset(id: string): Promise<Preset[]> {
@@ -217,17 +246,63 @@ export async function probeSequencePaths(paths: string[], presetId: string, defa
   return invoke("probe_sequence_paths", { paths, presetId, defaultFps });
 }
 
-export async function startEncode(jobs: EncodeJob[], adaptive: boolean): Promise<string> {
-  if (!isTauriRuntime) return `demo-session-${jobs.length}`;
+// Keep the stack's original rows, thumbnail data URLs and UI drafts out of IPC.
+function mediaPayload({ members, customPreset, thumbnail, ...item }: QueueItem) {
+  return item;
+}
+
+export interface CrfSample {
+  bytes: number;
+  samples: number;
+  seconds: number;
+  encoder: string;
+}
+
+function encodePayload({ item, preset }: EncodeJob) {
+  return { item: mediaPayload(item), preset: normalizePreset(preset) };
+}
+
+export async function estimateCrfBatch(jobs: EncodeJob[]): Promise<(number | null)[]> {
+  if (!isTauriRuntime) {
+    // The standalone UI demo has no Rust media engine or actual input files.
+    return jobs.map(({ item, preset }) => Math.round(item.sizeBytes * .4 * 2 ** ((23 - preset.crf) / 6)));
+  }
+  return invoke("estimate_crf_batch", { jobs: jobs.map(encodePayload) });
+}
+
+export function sampleCrf(job: EncodeJob, requestId: string): Promise<CrfSample> {
+  return invoke("sample_crf", { job: encodePayload(job), requestId });
+}
+
+export function cancelCrfSample(requestId: string): Promise<void> {
+  return invoke("cancel_crf_sample", { requestId });
+}
+
+export async function startEncode(jobs: EncodeJob[], adaptive: boolean, sessionId: string): Promise<string> {
+  if (!isTauriRuntime) return sessionId;
   // The UI validates the active mode first. Restore defaults for any unfinished
   // inactive-mode inputs so NaN is never serialized as null into Rust numeric fields.
-  return invoke("start_encode", { jobs: jobs.map((job) => ({ ...job, preset: normalizePreset(job.preset) })), adaptive });
+  return invoke("start_encode", { jobs: jobs.map(encodePayload), adaptive, sessionId });
 }
 
 /** Render a real frame with the same editing filters used for encoding. */
-export async function previewMediaEdit(item: QueueItem, preset: Preset, atSeconds: number, compareOriginal = false, beforeSeconds: number | null = null): Promise<string> {
+export async function previewMediaEdit(item: QueueItem, preset: Preset, atSeconds: number, compareOriginal = false, beforeSeconds: number | null = null, requestId?: number, quick = false): Promise<string> {
   if (!isTauriRuntime) throw new Error("本地媒体静帧预览请在桌面版中使用。");
-  return invoke("preview_media_edit", { item, preset: normalizePreset(preset), atSeconds, compareOriginal, beforeSeconds });
+  return invoke("preview_media_edit", { item: mediaPayload(item), preset: normalizePreset(preset), atSeconds, compareOriginal, beforeSeconds, requestId, quick });
+}
+
+export interface MediaPreviewFrame {
+  seconds: number;
+  src: string;
+}
+
+export async function previewMediaWindow(item: QueueItem, preset: Preset, atSeconds: number, requestId: number): Promise<MediaPreviewFrame[]> {
+  if (!isTauriRuntime) return [];
+  return invoke("preview_media_window", { item: mediaPayload(item), preset: normalizePreset(preset), atSeconds, requestId, compareOriginal: false });
+}
+
+export async function cancelMediaPreview(requestId: number): Promise<void> {
+  if (isTauriRuntime) await invoke("cancel_media_preview", { requestId });
 }
 
 export async function setAdaptiveConcurrency(sessionId: string, enabled: boolean): Promise<void> {
@@ -262,9 +337,11 @@ export async function onNativeDrop(handler: (paths: string[]) => void): Promise<
 export function normalizePreset(preset: Partial<Preset>): Preset {
   const bitDepth = preset.bitDepth === "source" ? "source" : Number(preset.bitDepth ?? 0);
   const isLegacyProResDefault = preset.id === "prores-422-hq";
+  const newH265 = !preset.id && !preset.bitrateMode && (preset.codec ?? "h265") === "h265";
   return {
     id: preset.id ?? crypto.randomUUID(),
-    name: isLegacyProResDefault ? "ProRes 422 LT" : preset.name ?? "H.265 10bit HDR",
+    groupId: preset.groupId === "common" || preset.groupId === "hdr" || preset.groupId === "editing" ? preset.groupId : "",
+    name: isLegacyProResDefault ? "ProRes 422 LT" : preset.name ?? (newH265 ? "H.265 CRF 23" : "H.265 10bit HDR"),
     codec: preset.codec ?? "h265",
     resolutionMode: preset.resolutionMode ?? "source",
     shortEdge: preset.shortEdge ?? 1080,
@@ -274,7 +351,7 @@ export function normalizePreset(preset: Partial<Preset>): Preset {
     fpsMode: preset.fpsMode === "preset" || preset.fpsMode === "custom" ? preset.fpsMode : "source",
     fpsValue: Number.isFinite(preset.fpsValue) && (preset.fpsValue as number) > 0 ? (preset.fpsValue as number) : 30,
     bitrateMode: preset.bitrateMode === "crf" || preset.bitrateMode === "target_size" || preset.bitrateMode === "target_mbps"
-      ? preset.bitrateMode : "source_multiplier",
+      ? preset.bitrateMode : newH265 ? "crf" : "source_multiplier",
     crf: Number.isInteger(preset.crf) && (preset.crf as number) >= 5 && (preset.crf as number) <= 50 ? preset.crf as number : 23,
     targetSizeMb: Number.isFinite(preset.targetSizeMb) && (preset.targetSizeMb as number) >= 0.000001 && (preset.targetSizeMb as number) <= Number.MAX_SAFE_INTEGER / 1_000_000
       ? preset.targetSizeMb as number : 99,
@@ -283,7 +360,7 @@ export function normalizePreset(preset: Partial<Preset>): Preset {
     hardware: preset.hardware ?? "auto",
     outputMode: preset.outputMode ?? "subfolder",
     outputDir: preset.outputDir ?? "",
-    outputContainer: preset.outputContainer ?? (preset.codec === "prores" ? "mov" : "source"),
+    outputContainer: preset.outputContainer ?? "recommended",
     wavEncoding: preset.wavEncoding === "pcm24" || preset.wavEncoding === "float32" ? preset.wavEncoding : "pcm16",
     namingMode: preset.namingMode ?? "suffix_prefix",
     prefix: preset.prefix ?? "",
@@ -364,8 +441,18 @@ export async function savePreferences(preferences: AppPreferences): Promise<void
   localStorage.setItem(preferencesKey, JSON.stringify(normalized));
 }
 
+function defaultCrfPreset(previous?: Preset): Preset {
+  return normalizePreset({
+    id: "h265-crf-23", name: "H.265 CRF 23", codec: "h265",
+    bitrateMode: "crf", crf: 23, suffix: "_h265_crf23",
+    outputMode: previous?.outputMode, outputDir: previous?.outputDir,
+    keepTimes: previous?.keepTimes, hardware: previous?.hardware, cpuFallback: previous?.cpuFallback
+  });
+}
+
 function demoPresets(): Preset[] {
   return [
+    defaultCrfPreset(),
     normalizePreset({
       id: "h265-source-30",
       name: "H.265 10bit（保留 HDR）",
@@ -402,7 +489,6 @@ function demoPresets(): Preset[] {
       chroma: "422",
       bitrateMode: "source_multiplier",
       bitrateMultiplier: 1,
-      outputContainer: "mov",
       suffix: "_prores422lt"
     }),
     normalizePreset({ id: "h265-hlg-10bit", name: "H.265 HLG 10bit", codec: "h265", colorSpace: "rec2020", hdrMode: "hlg", hardware: "cpu", suffix: "_hlg" }),
@@ -454,8 +540,10 @@ function demoQueue(presetId: string): QueueItem[] {
   }));
 }
 
-function upsertPreset(items: Preset[], preset: Preset) {
-  return items.some((item) => item.id === preset.id)
-    ? items.map((item) => (item.id === preset.id ? preset : item))
-    : [...items, preset];
+function upsertPreset(items: Preset[], preset: Preset): Preset[] {
+  const existing = items.find((item) => item.id === preset.id);
+  if (!existing) return [...items, preset];
+  const previous = presetGroup(existing);
+  const groupId: Preset["groupId"] = existing.groupId || (previous === presetGroup({ ...preset, groupId: "" }) ? "" : previous);
+  return items.map((item) => item.id === preset.id ? { ...preset, groupId } : item);
 }

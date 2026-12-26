@@ -25,8 +25,15 @@ use insta360::{is_insv, PanoramaPreferences};
 mod media_edit;
 use media_edit::MediaEdits;
 mod media_import;
+mod hevc_config;
+mod segments;
+mod timeline;
+use timeline::group_segments;
+pub mod cli;
 mod sdk_setup;
 mod compression;
+mod crf_forecast;
+mod crf_sample;
 use compression::TargetSizePlan;
 #[cfg(test)]
 mod compression_tests;
@@ -93,11 +100,32 @@ struct ToolStatus {
     insta360_sdk: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PresetGroup {
+    #[default]
+    #[serde(rename = "")]
+    Auto,
+    Common,
+    Hdr,
+    Editing,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresetOrderEntry {
+    id: String,
+    #[serde(default)]
+    group_id: PresetGroup,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preset {
     id: String,
     name: String,
+    #[serde(default)]
+    group_id: PresetGroup,
     codec: String,
     resolution_mode: String,
     #[serde(default = "default_short_edge")]
@@ -127,6 +155,9 @@ struct Preset {
     output_dir: String,
     #[serde(default = "default_output_container")]
     output_container: String,
+    /// Keep the v1 wire name. v1 introduced recommended containers, v2 CRF 23.
+    #[serde(default, rename = "containerDefaultsVersion")]
+    defaults_version: u8,
     #[serde(default = "default_wav_encoding")]
     wav_encoding: String,
     naming_mode: String,
@@ -161,6 +192,21 @@ struct Preset {
     lut_intensity: u8,
     #[serde(default = "default_true")]
     cpu_fallback: bool,
+    // Keep fields written by other app versions when reordering this library.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+impl Preset {
+    fn automatic_group(&self) -> PresetGroup {
+        if matches!(self.codec.as_str(), "copy" | "prores") {
+            PresetGroup::Editing
+        } else if matches!(self.hdr_mode.as_str(), "hlg" | "hdr10" | "dolby_vision") {
+            PresetGroup::Hdr
+        } else {
+            PresetGroup::Common
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +214,8 @@ struct Preset {
 struct QueueItem {
     id: String,
     source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    segments: Vec<segments::Segment>,
     file_name: String,
     codec: String,
     width: u32,
@@ -273,6 +321,7 @@ impl Default for QueueItem {
         Self {
             id: String::new(),
             source: String::new(),
+            segments: Vec::new(),
             file_name: "video".into(),
             codec: String::new(),
             width: 0,
@@ -336,8 +385,34 @@ struct EncodeProgress {
     alpha_output: Option<String>,
 }
 
+// A session owns its event channel. Even an event already in the webview's
+// message queue must not update the next run of the same media.
+trait ProgressSink {
+    fn report(&self, progress: EncodeProgress);
+}
+
+#[derive(Clone)]
+struct DesktopProgress {
+    app: tauri::AppHandle,
+    session_id: String,
+}
+
+impl ProgressSink for DesktopProgress {
+    fn report(&self, progress: EncodeProgress) {
+        #[derive(Clone, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Event<'a> {
+            session_id: &'a str,
+            #[serde(flatten)]
+            progress: EncodeProgress,
+        }
+        let _ = self.app.emit("encode-progress", Event { session_id: &self.session_id, progress });
+    }
+}
+
 #[derive(Debug, Clone)]
 enum EncodePhase {
+    Copy,
     Main {
         reserve_alpha: bool,
     },
@@ -363,7 +438,7 @@ fn phase_progress(raw: u8, phase: &EncodePhase) -> u8 {
         } => raw.min(89) as u8,
         EncodePhase::Main {
             reserve_alpha: false,
-        } => raw as u8,
+        } | EncodePhase::Copy => raw as u8,
         EncodePhase::InsvEncode => (35 + raw * 64 / 100) as u8,
         EncodePhase::TargetSize { attempt, reserve_alpha, stitched } => {
             let index = (*attempt).min(2);
@@ -382,6 +457,7 @@ fn phase_status(raw: u8, phase: &EncodePhase) -> String {
     let progress = phase_progress(raw, phase);
     match phase {
         EncodePhase::Main { .. } | EncodePhase::InsvEncode => format!("编码中 {progress}%"),
+        EncodePhase::Copy => format!("正在复制 {progress}%"),
         EncodePhase::TargetSize { attempt: 0, .. } => format!("目标体积编码 {progress}%"),
         EncodePhase::TargetSize { attempt, .. } => format!("体积校正编码 {attempt}/2 · {progress}%"),
         EncodePhase::Alpha { .. } => format!("生成 Alpha 遮罩 {progress}%"),
@@ -390,7 +466,7 @@ fn phase_status(raw: u8, phase: &EncodePhase) -> String {
 
 fn phase_output_paths(output: &Path, phase: &EncodePhase) -> (String, Option<String>) {
     match phase {
-        EncodePhase::Main { .. } | EncodePhase::InsvEncode | EncodePhase::TargetSize { .. } => {
+        EncodePhase::Main { .. } | EncodePhase::Copy | EncodePhase::InsvEncode | EncodePhase::TargetSize { .. } => {
             (output.to_string_lossy().to_string(), None)
         }
         EncodePhase::Alpha {
@@ -459,24 +535,37 @@ pub fn run() {
             get_tool_status,
             load_presets,
             save_preset,
+            reorder_presets,
             delete_preset,
             load_preferences,
             save_preferences,
             import_lut_files,
             probe_paths,
+            timeline::detect_segments,
+            timeline::cancel_segment_detection,
             media_import::prepare_media_import,
             media_import::probe_media_file,
             media_import::load_media_thumbnail,
             probe_sequence_paths,
+            crf_forecast::estimate_crf_batch,
+            sample_crf,
+            cancel_crf_sample,
             start_encode,
             cancel_encode,
             set_adaptive_concurrency,
             media_edit::preview_media_edit,
+            media_edit::preview_media_window,
+            media_edit::cancel_media_preview,
             sdk_setup::detect_insta360_sdk,
             sdk_setup::setup_insta360_sdk,
             sdk_setup::open_insta360_sdk_download,
             reveal_path
         ])
+        .on_window_event(|_, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                stop_crf_sample(None);
+            }
+        })
         .setup(|app| {
             startup_log("设置：窗口已创建，进入 setup");
             let path = presets_path(app.handle()).map_err(io::Error::other)?;
@@ -634,8 +723,12 @@ fn detected_encoders() -> Vec<String> {
         .clone()
 }
 
+// Serialize read-modify-write operations, including the LUT migration on load.
+static PRESET_LIBRARY: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
 fn load_presets(app: tauri::AppHandle) -> Result<Vec<Preset>, String> {
+    let _guard = PRESET_LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
     let config = portable_config_dir(&app)?;
     let exe_dir = executable_dir_path()?;
     let path = config.join("presets.json");
@@ -653,14 +746,22 @@ fn load_presets(app: tauri::AppHandle) -> Result<Vec<Preset>, String> {
 
 #[tauri::command]
 fn save_preset(app: tauri::AppHandle, preset: Preset) -> Result<Vec<Preset>, String> {
+    let _guard = PRESET_LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
     let config = portable_config_dir(&app)?;
     let exe_dir = executable_dir_path()?;
     let path = config.join("presets.json");
     let mut preset = preset;
+    preset.defaults_version = PRESET_DEFAULTS_VERSION;
     normalize_preset_lut_name(&mut preset, &exe_dir);
-    let mut presets = read_presets(&path).unwrap_or_else(|_| default_presets());
+    let mut presets = read_presets(&path).map_err(|error| error.to_string())?;
     normalize_preset_lut_names(&mut presets, &exe_dir);
     if let Some(existing) = presets.iter_mut().find(|item| item.id == preset.id) {
+        // Overwriting edits the target in place. Only an explicit drag can move it.
+        preset.group_id = match existing.group_id {
+            PresetGroup::Auto if existing.automatic_group() != preset.automatic_group() => existing.automatic_group(),
+            group => group,
+        };
+        preset.extra = std::mem::take(&mut existing.extra);
         *existing = preset;
     } else {
         presets.push(preset);
@@ -670,11 +771,38 @@ fn save_preset(app: tauri::AppHandle, preset: Preset) -> Result<Vec<Preset>, Str
 }
 
 #[tauri::command]
+fn reorder_presets(app: tauri::AppHandle, order: Vec<PresetOrderEntry>) -> Result<Vec<Preset>, String> {
+    let _guard = PRESET_LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
+    let path = presets_path(&app)?;
+    let saved = read_presets(&path).map_err(|error| error.to_string())?;
+    let presets = ordered_presets(saved, order)?;
+    write_presets(&path, &presets).map_err(|error| format_portable_write_error(&path, error))?;
+    Ok(presets)
+}
+
+fn ordered_presets(saved: Vec<Preset>, order: Vec<PresetOrderEntry>) -> Result<Vec<Preset>, String> {
+    const STALE: &str = "预设列表已变化或包含重复项，请重新加载后再排序";
+    if order.len() != saved.len() {
+        return Err(STALE.into());
+    }
+    // Accept only a complete permutation. Settings always come from disk.
+    let mut by_id: HashMap<_, _> = saved.into_iter().map(|p| (p.id.clone(), p)).collect();
+    let mut sorted = Vec::with_capacity(order.len());
+    for entry in order {
+        let mut preset = by_id.remove(&entry.id).ok_or(STALE)?;
+        preset.group_id = entry.group_id;
+        sorted.push(preset);
+    }
+    Ok(sorted)
+}
+
+#[tauri::command]
 fn delete_preset(app: tauri::AppHandle, id: String) -> Result<Vec<Preset>, String> {
+    let _guard = PRESET_LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
     let config = portable_config_dir(&app)?;
     let exe_dir = executable_dir_path()?;
     let path = config.join("presets.json");
-    let mut presets = read_presets(&path).unwrap_or_else(|_| default_presets());
+    let mut presets = read_presets(&path).map_err(|error| error.to_string())?;
     normalize_preset_lut_names(&mut presets, &exe_dir);
     presets.retain(|preset| preset.id != id);
     write_presets(&path, &presets).map_err(|error| format_portable_write_error(&path, error))?;
@@ -1037,11 +1165,52 @@ fn format_fps(fps: f64) -> String {
     }
 }
 
+// Sampling has its own cancellation scope. A delayed cancel from a previous
+// selection must never interrupt a newer sample or the actual encode queue.
+static ACTIVE_SAMPLE: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
+
+fn stop_crf_sample(request: Option<&str>) {
+    let mut active = ACTIVE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, cancel)) = active.as_ref() {
+        if request.is_none() || request == Some(id.as_str()) {
+            cancel.store(true, Ordering::Relaxed);
+            *active = None;
+        }
+    }
+}
+
 #[tauri::command]
-async fn start_encode(app: tauri::AppHandle, jobs: Vec<EncodeJob>, adaptive: bool) -> Result<String, String> {
+fn cancel_crf_sample(request_id: String) {
+    stop_crf_sample(Some(&request_id));
+}
+
+#[tauri::command]
+async fn sample_crf(mut job: EncodeJob, request_id: String) -> Result<crf_sample::SampleEstimate, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = ACTIVE_SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, previous)) = active.replace((request_id.clone(), Arc::clone(&cancel))) {
+            previous.store(true, Ordering::Relaxed);
+        }
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        if job.preset.lut_enabled && !job.preset.lut_name.is_empty() {
+            job.preset.lut_name = resolve_stored_lut_path(&executable_dir_path()?, &job.preset.lut_name)
+                .to_string_lossy().into_owned();
+        }
+        validate_job(&job)?;
+        crf_sample::sample(&job.item, &job.preset, &cancel)
+    }).await;
+    stop_crf_sample(Some(&request_id));
+    result.map_err(|error| format!("抽样任务失败：{error}"))?
+}
+
+#[tauri::command]
+async fn start_encode(app: tauri::AppHandle, jobs: Vec<EncodeJob>, adaptive: bool, session_id: Option<String>) -> Result<String, String> {
     if jobs.is_empty() {
         return Err("没有可编码的任务".into());
     }
+    stop_crf_sample(None);
     let exe_dir = executable_dir_path()?;
     let jobs = jobs
         .into_iter()
@@ -1061,15 +1230,19 @@ async fn start_encode(app: tauri::AppHandle, jobs: Vec<EncodeJob>, adaptive: boo
     })
     .await
     .map_err(|error| format!("编码预检查异常：{error}"))??;
-    let session_id = Uuid::new_v4().to_string();
+    let session_id = session_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let app = DesktopProgress { app, session_id: session_id.clone() };
     let session = Arc::new(EncodeSession {
         cancel: Arc::new(AtomicBool::new(false)),
         adaptive: AtomicBool::new(adaptive),
     });
-    encode_sessions()
-        .lock()
-        .map_err(|_| "无法创建编码会话".to_string())?
-        .insert(session_id.clone(), session.clone());
+    {
+        let mut sessions = encode_sessions().lock().map_err(|_| "无法创建编码会话".to_string())?;
+        if sessions.contains_key(&session_id) {
+            return Err("编码会话已存在".into());
+        }
+        sessions.insert(session_id.clone(), session.clone());
+    }
     let thread_session_id = session_id.clone();
     thread::spawn(move || {
         let mut pending: VecDeque<EncodeJob> = jobs.into();
@@ -1107,7 +1280,7 @@ async fn start_encode(app: tauri::AppHandle, jobs: Vec<EncodeJob>, adaptive: boo
                         _ => None,
                     };
                     if let Some((item_id, message)) = failure {
-                        let _ = worker_app.emit("encode-progress", EncodeProgress {
+                        worker_app.report(EncodeProgress {
                             item_id, progress: 0, status: "失败".into(), output: None,
                             ok: Some(false), message: Some(message), alpha_output: None,
                         });
@@ -1132,6 +1305,9 @@ async fn start_encode(app: tauri::AppHandle, jobs: Vec<EncodeJob>, adaptive: boo
 /// 编码域峰值在这里抽样一次写回 item；只在「HDR→SDR 且策略为 auto」时才解码。
 fn prepare_source_peak(job: &mut EncodeJob, cancel: &AtomicBool) {
     job.item.coded_peak_ratio = 0.0;
+    if job.preset.codec == "copy" {
+        return;
+    }
     if matches!(output_extension(&job.item, &job.preset).as_str(), "m4a" | "wav" | "mp3") {
         return;
     }
@@ -1163,6 +1339,7 @@ fn preflight_jobs(jobs: &[EncodeJob]) -> Result<(), String> {
     let mut required_by_directory: HashMap<PathBuf, u64> = HashMap::new();
     for job in jobs {
         validate_job(job)?;
+        timeline::validate(&job.item)?;
         let source = Path::new(&job.item.source);
         if !source.is_file() {
             return Err(format!("源媒体不存在：{}", source.display()));
@@ -1234,6 +1411,10 @@ fn preflight_jobs(jobs: &[EncodeJob]) -> Result<(), String> {
 }
 
 fn validate_preset(preset: &Preset) -> Result<(), String> {
+    // A stream-copy preset can retain the previous encoder's inactive options.
+    if preset.codec == "copy" {
+        return Ok(());
+    }
     preset.panorama.validate()?;
     if !matches!(preset.bitrate_mode.as_str(), "crf" | "target_size" | "source_multiplier" | "target_mbps") {
         return Err(format!("不支持的压缩模式：{}", preset.bitrate_mode));
@@ -1280,7 +1461,7 @@ fn validate_preset(preset: &Preset) -> Result<(), String> {
     }
     if !matches!(
         preset.output_container.as_str(),
-        "source" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "m4a" | "wav" | "mp3"
+        "recommended" | "source" | "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v" | "m4a" | "wav" | "mp3"
     ) {
         return Err(format!("不支持的封装格式：{}", preset.output_container));
     }
@@ -1322,6 +1503,15 @@ fn validate_job(job: &EncodeJob) -> Result<(), String> {
     let job = &effective_job;
     media_edit::validate(&job.item, &job.preset)?;
     validate_preset(&job.preset)?;
+    if job.preset.codec == "copy" {
+        if !matches!(job.item.media_kind.as_str(), "video" | "audio") || is_insv(Path::new(&job.item.source)) {
+            return Err(format!("“{}”需要先生成音视频流。序列帧和 INSV 原片请使用转码模式", job.item.file_name));
+        }
+        if !job.item.external_audio.trim().is_empty() || job.item.export_alpha_mask {
+            return Err("无损编辑保留原音视频流。请移除外接音频和 Alpha 遮罩，或使用转码模式".into());
+        }
+        return Ok(());
+    }
     if is_insv(Path::new(&job.item.source)) {
         insta360::validate_insv_job(&job.item, &job.preset)?;
     }
@@ -1455,6 +1645,9 @@ fn validate_job(job: &EncodeJob) -> Result<(), String> {
 fn estimated_output_bytes(item: &QueueItem, preset: &Preset) -> u64 {
     let duration = media_edit::duration(item).max(0.001);
     let fraction = (duration / item.duration.max(0.001)).min(1.0);
+    if preset.codec == "copy" {
+        return (timeline::retained_bytes(item) * fraction) as u64;
+    }
     let container = output_extension(item, preset);
     if container == "wav" {
         let bytes = match preset.wav_encoding.as_str() { "float32" => 4.0, "pcm24" => 3.0, _ => 2.0 };
@@ -1657,9 +1850,8 @@ fn available_memory() -> Option<u64> {
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn available_memory() -> Option<u64> { None }
 
-fn emit_cancelled(app: &tauri::AppHandle, item_id: String) {
-    let _ = app.emit(
-        "encode-progress",
+fn emit_cancelled(app: &dyn ProgressSink, item_id: String) {
+    app.report(
         EncodeProgress {
             item_id,
             progress: 0,
@@ -1672,8 +1864,27 @@ fn emit_cancelled(app: &tauri::AppHandle, item_id: String) {
     );
 }
 
+const PRESET_DEFAULTS_VERSION: u8 = 2;
+const DEFAULT_PRESET_ID: &str = "h265-crf-23";
+
+fn default_crf_preset(previous: Option<&Preset>) -> Preset {
+    let mut preset = preset_with_defaults(DEFAULT_PRESET_ID, "H.265 CRF 23", "h265", "_h265_crf23");
+    preset.bitrate_mode = "crf".into();
+    // Keep the user's output location and hardware preferences, without
+    // turning a crop, LUT, color override or bitrate into a new default.
+    if let Some(old) = previous {
+        preset.output_mode.clone_from(&old.output_mode);
+        preset.output_dir.clone_from(&old.output_dir);
+        preset.keep_times = old.keep_times;
+        preset.hardware.clone_from(&old.hardware);
+        preset.cpu_fallback = old.cpu_fallback;
+    }
+    preset
+}
+
 fn default_presets() -> Vec<Preset> {
     vec![
+        default_crf_preset(None),
         preset_with_defaults(
             "h265-source-30",
             "H.265 原视频参数 30%码率",
@@ -1746,6 +1957,8 @@ fn preset_with_defaults(id: &str, name: &str, codec: &str, suffix: &str) -> Pres
     Preset {
         id: id.into(),
         name: name.into(),
+        group_id: PresetGroup::Auto,
+        extra: serde_json::Map::new(),
         codec: codec.into(),
         resolution_mode: "source".into(),
         short_edge: default_short_edge(),
@@ -1763,11 +1976,8 @@ fn preset_with_defaults(id: &str, name: &str, codec: &str, suffix: &str) -> Pres
         hardware: "auto".into(),
         output_mode: "subfolder".into(),
         output_dir: String::new(),
-        output_container: if codec == "prores" {
-            "mov".into()
-        } else {
-            default_output_container()
-        },
+        output_container: default_output_container(),
+        defaults_version: PRESET_DEFAULTS_VERSION,
         naming_mode: "suffix_prefix".into(),
         wav_encoding: default_wav_encoding(),
         prefix: String::new(),
@@ -1813,7 +2023,7 @@ fn default_custom_height() -> u32 {
 }
 
 fn default_output_container() -> String {
-    "source".into()
+    "recommended".into()
 }
 
 fn default_wav_encoding() -> String {
@@ -1946,7 +2156,38 @@ fn presets_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 fn read_presets(path: &Path) -> io::Result<Vec<Preset>> {
     let text = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text).unwrap_or_else(|_| default_presets()))
+    let mut presets: Vec<Preset> = serde_json::from_str(&text).map_err(|error| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("无法读取预设 {}：{error}", path.display()))
+    })?;
+    migrate_preset_defaults(&mut presets);
+    Ok(presets)
+}
+
+fn migrate_preset_defaults(presets: &mut Vec<Preset>) {
+    if !presets.iter().any(|p| p.defaults_version < PRESET_DEFAULTS_VERSION) {
+        return;
+    }
+    // Record this migration on the surviving rows, not only on the new one.
+    // A later deletion, including clearing the library, must stay deleted.
+    let add_crf = presets.iter().all(|p| p.defaults_version < 2 && p.id != DEFAULT_PRESET_ID);
+    let defaults = default_presets();
+    for preset in presets.iter_mut().filter(|p| p.defaults_version < PRESET_DEFAULTS_VERSION) {
+        if preset.defaults_version == 0 && preset.id != DEFAULT_PRESET_ID {
+            let built_in = defaults.iter().any(|p| p.id == preset.id && p.codec == preset.codec)
+                || (preset.id == "prores-422-hq" && preset.codec == "prores");
+            if built_in && (preset.output_container == "source"
+                || (preset.codec == "prores" && preset.output_container == "mov"))
+            {
+                preset.output_container = default_output_container();
+            }
+        }
+        preset.defaults_version = PRESET_DEFAULTS_VERSION;
+    }
+    if add_crf {
+        let previous = presets.iter().find(|p| p.id == "h265-source-30");
+        let preset = default_crf_preset(previous);
+        presets.insert(0, preset);
+    }
 }
 
 fn read_preferences(path: &Path) -> io::Result<Option<AppPreferences>> {
@@ -2484,6 +2725,7 @@ fn probe_video_metadata(path: &Path, preset_id: &str) -> Result<QueueItem, Strin
         .unwrap_or("");
 
     let mut item = QueueItem {
+        segments: Vec::new(),
         id: Uuid::new_v4().to_string(),
         source: path.to_string_lossy().to_string(),
         file_name,
@@ -2645,7 +2887,7 @@ impl Drop for TemporaryFileGuard {
 }
 
 fn encode_job(
-    app: &tauri::AppHandle,
+    app: &dyn ProgressSink,
     mut job: EncodeJob,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), (String, String)> {
@@ -2701,7 +2943,11 @@ fn encode_job(
     let mut encoding_preset = media_edit::effective_preset(&job.item, &job.preset);
     encoding_preset.output_container = output_extension(&job.item, &job.preset);
 
-    let sequence_list = if job.item.media_kind == "sequence" {
+    let copying_overlap = encoding_preset.codec == "copy" && timeline::has_overlap(&job.item);
+    let sequence_list = if !job.item.segments.is_empty() {
+        Some(timeline::write_concat(&job.item, &temporary_output, copying_overlap)
+            .map_err(|error| (item_id.clone(), error))?)
+    } else if job.item.media_kind == "sequence" {
         Some(
             write_sequence_concat_file(&job.item, &temporary_output)
                 .map_err(|error| (item_id.clone(), error))?,
@@ -2710,6 +2956,14 @@ fn encode_job(
         None
     };
     let _sequence_list_guard = sequence_list.clone().map(TemporaryFileGuard);
+    // Reordered video packets may need an earlier DTS cutoff. Audio and
+    // subtitles still end at the presentation time of the join.
+    let other_tracks = if copying_overlap && (job.item.audio_tracks > 0 || job.item.subtitle_tracks > 0) {
+        Some(TemporaryFileGuard(timeline::write_concat(&job.item, &temporary_output, false)
+            .map_err(|error| (item_id.clone(), error))?))
+    } else {
+        None
+    };
     if uses_target_size(&encoding_preset) {
         encoding_preset.target_size_plan = Some(
             target_size_plan(encoding_item, &encoding_preset)
@@ -2726,7 +2980,9 @@ fn encode_job(
             emit_cancelled(app, item_id);
             return Ok(());
         }
-        let main_phase = if encoding_preset.target_size_plan.is_some() {
+        let main_phase = if encoding_preset.codec == "copy" {
+            EncodePhase::Copy
+        } else if encoding_preset.target_size_plan.is_some() {
             EncodePhase::TargetSize {
                 attempt,
                 reserve_alpha: job.item.export_alpha_mask,
@@ -2739,7 +2995,7 @@ fn encode_job(
         };
         if let Err(error) = run_main_encode_attempt(
             app, &item_id, encoding_item, &mut encoding_preset, &temporary_output,
-            &output, sequence_list.as_deref(), cancel, &main_phase,
+            &output, sequence_list.as_deref(), other_tracks.as_ref().map(|g| g.0.as_path()), cancel, &main_phase,
         ) {
             if error == CANCELLED_ERROR {
                 emit_cancelled(app, item_id);
@@ -2806,8 +3062,7 @@ fn encode_job(
             main_output: output.to_string_lossy().to_string(),
             alpha_output: alpha_output.to_string_lossy().to_string(),
         };
-        let _ = app.emit(
-            "encode-progress",
+        app.report(
             EncodeProgress {
                 item_id: item_id.clone(),
                 progress: phase_progress(0, &alpha_phase),
@@ -2851,8 +3106,7 @@ fn encode_job(
     }
 
     if let Some(error) = timestamp_error {
-        let _ = app.emit(
-            "encode-progress",
+        app.report(
             EncodeProgress {
                 item_id: job.item.id,
                 progress: 100,
@@ -2867,8 +3121,7 @@ fn encode_job(
         );
         return Ok(());
     }
-    let _ = app.emit(
-        "encode-progress",
+    app.report(
         EncodeProgress {
             item_id: job.item.id,
             progress: 100,
@@ -2897,13 +3150,14 @@ fn encode_job(
 }
 
 fn run_main_encode_attempt(
-    app: &tauri::AppHandle,
+    app: &dyn ProgressSink,
     item_id: &str,
     item: &QueueItem,
     preset: &mut Preset,
     temporary_output: &Path,
     output: &Path,
     sequence_list: Option<&Path>,
+    other_tracks: Option<&Path>,
     cancel: &Arc<AtomicBool>,
     phase: &EncodePhase,
 ) -> Result<(), String> {
@@ -2912,7 +3166,11 @@ fn run_main_encode_attempt(
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_ERROR.into());
         }
-        let args = build_ffmpeg_args_with_sequence(item, preset, temporary_output, sequence_list);
+        let args = if other_tracks.is_some() {
+            build_copy_args(item, temporary_output, sequence_list, other_tracks)
+        } else {
+            build_ffmpeg_args_with_sequence(item, preset, temporary_output, sequence_list)
+        };
         let encoder = video_encoder(item, preset);
         let quality_label = if encoder.ends_with("_nvenc") { "CQ" } else { "CRF" };
         let plan_message = preset.target_size_plan.map(|plan| format!(
@@ -2920,7 +3178,7 @@ fn run_main_encode_attempt(
             plan.target_bytes as f64 / 1_000_000.0, quality_label, plan.crf,
             plan.video_bitrate as f64 / 1_000_000.0, plan.audio_bitrate / 1_000,
         )).unwrap_or_default();
-        let _ = app.emit("encode-progress", EncodeProgress {
+        app.report(EncodeProgress {
             item_id: item_id.into(),
             progress: phase_progress(0, phase),
             status: if first_error.is_some() { "正在切换 CPU 编码".into() } else { phase_status(0, phase) },
@@ -2950,7 +3208,7 @@ fn run_main_encode_attempt(
 }
 
 fn run_ffmpeg(
-    app: &tauri::AppHandle,
+    app: &dyn ProgressSink,
     item_id: &str,
     item: &QueueItem,
     args: &[String],
@@ -3005,8 +3263,7 @@ fn run_ffmpeg(
             }
             if let Some(progress) = parse_progress(&line, media_edit::duration(item)) {
                 let (reported_output, alpha_output) = phase_output_paths(output, phase);
-                let _ = app.emit(
-                    "encode-progress",
+                app.report(
                     EncodeProgress {
                         item_id: item_id.to_string(),
                         progress: phase_progress(progress, phase),
@@ -3074,19 +3331,15 @@ fn build_output_path(item: &QueueItem, preset: &Preset) -> PathBuf {
 }
 
 fn output_extension(item: &QueueItem, preset: &Preset) -> String {
-    if preset.output_container != "source" {
-        return preset.output_container.clone();
-    }
-    if is_insv(Path::new(&item.source)) {
-        return if preset.codec == "prores" {
-            "mov"
-        } else {
-            "mp4"
+    if preset.codec != "copy" {
+        match preset.output_container.as_str() {
+            "recommended" if matches!(preset.codec.as_str(), "h264" | "h265" | "av1") => return "mp4".into(),
+            "recommended" | "source" => {}
+            explicit => return explicit.to_owned(),
         }
-        .into();
-    }
-    if matches!(item.media_kind.as_str(), "sequence" | "audio") {
-        return "mp4".into();
+        if is_insv(Path::new(&item.source)) || matches!(item.media_kind.as_str(), "sequence" | "audio") {
+            return if preset.codec == "prores" { "mov" } else { "mp4" }.into();
+        }
     }
     Path::new(&item.source)
         .extension()
@@ -3100,14 +3353,13 @@ fn output_extension(item: &QueueItem, preset: &Preset) -> String {
         .to_ascii_lowercase()
 }
 
-/// Target output frame rate when the preset asks for one. Dolby Vision stream
-/// copy cannot re-time frames, so it always stays on the source rate.
+/// Stream copying cannot re-time frames, so it always stays on the source rate.
 fn output_fps(preset: &Preset) -> Option<f64> {
     match preset.fps_mode.as_str() {
         "preset" | "custom"
             if preset.fps_value.is_finite()
                 && preset.fps_value > 0.0
-                && preset.hdr_mode != "dolby_vision" =>
+                && preset.codec != "copy" && preset.hdr_mode != "dolby_vision" =>
         {
             Some(preset.fps_value)
         }
@@ -3295,12 +3547,67 @@ fn build_ffmpeg_args(item: &QueueItem, preset: &Preset, output: &Path) -> Vec<St
     build_ffmpeg_args_with_sequence(item, preset, output, None)
 }
 
+fn append_media_input(args: &mut Vec<String>, item: &QueueItem, list: Option<&Path>, decoding: bool) {
+    if let Some(list) = list {
+        if decoding && timeline::has_overlap(item) {
+            args.extend(["-segment_time_metadata".into(), "1".into()]);
+        }
+        args.extend([
+            "-f".into(), "concat".into(), "-safe".into(), "0".into(),
+            "-i".into(), list.to_string_lossy().to_string(),
+        ]);
+        // Video chapters already carry timestamps. Only still sequences need -r.
+        if item.media_kind == "sequence" {
+            args.extend(["-r".into(), format!("{:.6}", item.sequence_fps.max(0.001))]);
+        }
+    } else {
+        args.extend(["-i".into(), item.source.clone()]);
+    }
+}
+
+fn build_copy_args(item: &QueueItem, output: &Path, concat: Option<&Path>, other_tracks: Option<&Path>) -> Vec<String> {
+    let mut args = vec![
+        "-y".into(), "-hide_banner".into(), "-progress".into(), "pipe:2".into(), "-nostats".into(),
+    ];
+    // Input seeking retains keyframe preroll. An output-side -ss could skip
+    // the first GOP and leave audio playing over black video.
+    let trim = item.edits.as_ref();
+    for list in std::iter::once(concat).chain(other_tracks.map(Some)) {
+        if let Some(edit) = trim.filter(|edit| edit.trim_start > 0.0) {
+            args.extend(["-ss".into(), format!("{:.6}", edit.trim_start)]);
+        }
+        append_media_input(&mut args, item, list, false);
+    }
+    if trim.is_some_and(|edit| edit.trim_end > 0.0) {
+        args.extend(["-t".into(), format!("{:.6}", media_edit::duration(item))]);
+    }
+    // Do not map opaque camera data tracks which many muxers cannot rewrite.
+    // Keep all audio, video, subtitle and attachment streams without filters.
+    let aux = usize::from(other_tracks.is_some());
+    // The concat demuxer has no container-level creation_time of its own.
+    if let Some(time) = item.segments.first().and_then(|s| s.recorded_at)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        args.extend(["-metadata".into(), format!("creation_time={}", time.to_rfc3339())]);
+    }
+    args.extend([
+        "-map".into(), "0:v?".into(), "-map".into(), format!("{aux}:a?"),
+        "-map".into(), format!("{aux}:s?"), "-map".into(), "0:t?".into(),
+        "-map_metadata".into(), "0".into(), "-c".into(), "copy".into(),
+        output.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
 fn build_ffmpeg_args_with_sequence(
     item: &QueueItem,
     preset: &Preset,
     output: &Path,
     sequence_list: Option<&Path>,
 ) -> Vec<String> {
+    if preset.codec == "copy" {
+        return build_copy_args(item, output, sequence_list, None);
+    }
     let effective = media_edit::effective_preset(item, preset);
     let preset = &effective;
     if item.media_kind == "audio" || !item.external_audio.trim().is_empty() {
@@ -3315,20 +3622,7 @@ fn build_ffmpeg_args_with_sequence(
         "pipe:2".into(),
         "-nostats".into(),
     ];
-    if let Some(list) = sequence_list {
-        args.extend([
-            "-f".into(),
-            "concat".into(),
-            "-safe".into(),
-            "0".into(),
-            "-i".into(),
-            list.to_string_lossy().to_string(),
-            "-r".into(),
-            format!("{:.6}", item.sequence_fps.max(0.001)),
-        ]);
-    } else {
-        args.extend(["-i".into(), item.source.clone()]);
-    }
+    append_media_input(&mut args, item, sequence_list, true);
 
     media_edit::append_trim(&mut args, item);
     if matches!(output_extension(item, preset).as_str(), "m4a" | "wav" | "mp3") {
@@ -3376,7 +3670,7 @@ fn build_ffmpeg_args_with_sequence(
         args.extend(["-c:v".into(), "copy".into(), "-tag:v".into(), "hvc1".into()]);
     } else {
         args.extend(["-c:v".into(), encoder.clone()]);
-        if let Some(filter) = video_filter(item, preset) {
+        if let Some(filter) = encoding_filter(item, preset) {
             args.extend(["-vf".into(), filter]);
         }
 
@@ -3525,20 +3819,7 @@ fn build_ffmpeg_args_with_audio(
             },
         ]);
     } else {
-        if let Some(list) = sequence_list {
-            args.extend([
-                "-f".into(),
-                "concat".into(),
-                "-safe".into(),
-                "0".into(),
-                "-i".into(),
-                list.to_string_lossy().to_string(),
-                "-r".into(),
-                format!("{:.6}", item.sequence_fps.max(0.001)),
-            ]);
-        } else {
-            args.extend(["-i".into(), item.source.clone()]);
-        }
+        append_media_input(&mut args, item, sequence_list, true);
         args.extend(["-i".into(), item.external_audio.clone()]);
     }
 
@@ -3564,7 +3845,7 @@ fn build_ffmpeg_args_with_audio(
                 "drawtext=text='%{pts\\:hms}':fontcolor=white:fontsize=48:x=(w-text_w)/2:y=(h-text_h)/2".into(),
             ]);
         }
-    } else if let Some(filter) = video_filter(item, preset) {
+    } else if let Some(filter) = encoding_filter(item, preset) {
         args.extend(["-vf".into(), filter]);
     }
     if preset.codec == "prores" {
@@ -3643,22 +3924,12 @@ fn build_alpha_ffmpeg_args_with_sequence(
         "pipe:2".into(),
         "-nostats".into(),
     ];
-    if let Some(list) = sequence_list {
-        args.extend([
-            "-f".into(),
-            "concat".into(),
-            "-safe".into(),
-            "0".into(),
-            "-i".into(),
-            list.to_string_lossy().to_string(),
-            "-r".into(),
-            format!("{:.6}", item.sequence_fps.max(0.001)),
-        ]);
-    } else {
-        args.extend(["-i".into(), item.source.clone()]);
-    }
+    append_media_input(&mut args, item, sequence_list, true);
     media_edit::append_trim(&mut args, item);
     let mut filters = vec!["format=rgba".into(), "alphaextract".into()];
+    if timeline::has_overlap(item) {
+        filters.insert(0, "select=concatdec_select".into());
+    }
     if item.media_kind == "sequence" {
         filters.push(format!("setpts=N/({:.6}*TB)", item.sequence_fps.max(0.001)));
         filters.push(format!("scale={}:{},setsar={:.6}", item.width.max(2), item.height.max(2), item.sequence_pixel_aspect.max(0.001)));
@@ -3725,12 +3996,27 @@ fn build_alpha_ffmpeg_args_with_sequence(
     args
 }
 
+// Outpoints are packet-based, so a decoder may still display a reordered
+// frame from the overlap. Only concat exports have segment time metadata.
+fn encoding_filter(item: &QueueItem, preset: &Preset) -> Option<String> {
+    let filter = video_filter(item, preset);
+    if timeline::has_overlap(item) {
+        let select = "select=concatdec_select";
+        Some(filter.map_or_else(|| select.to_string(), |rest| format!("{select},{rest}")))
+    } else {
+        filter
+    }
+}
+
 fn video_filter(item: &QueueItem, preset: &Preset) -> Option<String> {
     let exe_dir = executable_dir_path().unwrap_or_else(|_| PathBuf::from("."));
     video_filter_with_exe_dir(item, preset, &exe_dir)
 }
 
 fn video_filter_with_exe_dir(item: &QueueItem, preset: &Preset, exe_dir: &Path) -> Option<String> {
+    if preset.codec == "copy" {
+        return None;
+    }
     let effective = media_edit::effective_preset(item, preset);
     let preset = &effective;
     let mut filters = Vec::new();
@@ -4084,6 +4370,9 @@ fn pixel_format(item: &QueueItem, preset: &Preset) -> String {
 }
 
 fn video_encoder(item: &QueueItem, preset: &Preset) -> String {
+    if preset.codec == "copy" {
+        return "copy".into();
+    }
     if matches!(preset.hdr_mode.as_str(), "hlg" | "hdr10")
         || matches!(resolved_chroma(item, preset), "422" | "444")
         || (preset.codec == "h264" && resolved_bit_depth(item, preset) == 10)
@@ -4148,7 +4437,7 @@ fn filter_available(name: &str) -> bool {
 }
 
 fn compression_controls_apply(preset: &Preset) -> bool {
-    preset.codec != "prores" && preset.hdr_mode != "dolby_vision"
+    !matches!(preset.codec.as_str(), "prores" | "copy") && preset.hdr_mode != "dolby_vision"
         && !matches!(preset.output_container.as_str(), "m4a" | "wav" | "mp3")
 }
 
@@ -5166,6 +5455,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crf_default_migrates_once_and_preserves_saved_presets() {
+        let defaults = default_presets();
+        assert_eq!(defaults[0].id, DEFAULT_PRESET_ID);
+        let mut old = defaults.into_iter().find(|p| p.id == "h265-source-30").unwrap();
+        old.defaults_version = 1;
+        old.output_mode = "single_folder".into();
+        old.output_dir = "exports".into();
+        old.keep_times = false;
+        old.hardware = "cpu".into();
+        old.resolution_mode = "short_edge".into();
+        old.output_container = "mov".into();
+        old.lut_enabled = true;
+        old.lut_name = "old.cube".into();
+        old.group_id = PresetGroup::Hdr;
+        let mut custom = preset_with_defaults("mine", "My preset", "h264", "_mine");
+        custom.defaults_version = 0;
+        custom.output_container = "source".into();
+        custom.extra.insert("userMetadata".into(), serde_json::json!(42));
+        let mut library = vec![custom, old];
+        let mut expected = library.clone();
+        for preset in &mut expected { preset.defaults_version = PRESET_DEFAULTS_VERSION; }
+
+        migrate_preset_defaults(&mut library);
+        let first = &library[0];
+        assert_eq!(first.id, DEFAULT_PRESET_ID);
+        assert_eq!((first.codec.as_str(), first.bitrate_mode.as_str(), first.crf), ("h265", "crf", 23));
+        assert_eq!(first.resolution_mode, "source");
+        assert_eq!(first.output_container, "recommended");
+        assert_eq!(first.output_mode, "single_folder");
+        assert_eq!(first.output_dir, "exports");
+        assert_eq!(first.hardware, "cpu");
+        assert!(!first.keep_times && !first.lut_enabled && first.lut_name.is_empty());
+        assert_eq!(serde_json::to_value(&library[1..]).unwrap(), serde_json::to_value(&expected).unwrap());
+
+        // Deletion writes only the remaining rows to presets.json.
+        let saved = serde_json::to_vec(&library[1..]).unwrap();
+        let mut reopened: Vec<Preset> = serde_json::from_slice(&saved).unwrap();
+        migrate_preset_defaults(&mut reopened);
+        assert_eq!(reopened.len(), 2);
+        assert_eq!(reopened[0].id, "mine");
+        reopened.clear();
+        migrate_preset_defaults(&mut reopened);
+        assert!(reopened.is_empty());
+    }
+
+    #[test]
+    fn ordered_presets_preserve_parameters_and_reject_stale_entries() {
+        let source = vec![
+            preset_with_defaults("first", "First", "h264", "_1"),
+            preset_with_defaults("second", "Second", "av1", "_2"),
+        ];
+        let entry = |id: &str, group_id| PresetOrderEntry { id: id.into(), group_id };
+        let ordered = ordered_presets(source.clone(), vec![
+            entry("second", PresetGroup::Editing), entry("first", PresetGroup::Auto)
+        ]).unwrap();
+        assert_eq!(ordered[0].id, "second");
+        assert_eq!(ordered[0].group_id, PresetGroup::Editing);
+        assert_eq!(ordered[0].codec, source[1].codec);
+        assert_eq!(ordered[1].suffix, source[0].suffix);
+        assert!(ordered_presets(source, vec![
+            entry("first", PresetGroup::Common), entry("first", PresetGroup::Hdr)
+        ]).is_err());
+    }
+
+    #[test]
+    fn recommended_container_and_lossless_edit_follow_source_rules() {
+        let mut item = QueueItem {
+            source: "chapter.MKV".into(),
+            duration: 9.0,
+            edits: Some(MediaEdits { trim_start: 1.0, trim_end: 4.0, ..Default::default() }),
+            ..QueueItem::default()
+        };
+        for codec in ["h265", "h264", "av1"] {
+            let mut preset = preset_with_defaults("demo", "", codec, "");
+            assert_eq!(output_extension(&item, &preset), "mp4");
+            preset.output_container = "source".into();
+            assert_eq!(output_extension(&item, &preset), "mkv");
+        }
+        let mut copy = preset_with_defaults("copy", "", "copy", "");
+        copy.output_container = "mov".into();
+        copy.hdr_mode = "dolby_vision".into();
+        copy.lut_enabled = true;
+        copy.bitrate_mode = "target_size".into();
+        assert!(!uses_target_size(&copy));
+        assert_eq!(output_extension(&item, &copy), "mkv");
+        assert!(validate_job(&EncodeJob { item: item.clone(), preset: copy.clone() }).is_ok());
+        let args = build_ffmpeg_args_with_sequence(
+            &item, &copy, Path::new("out.mkv"), Some(Path::new("stack.ffconcat")),
+        ).join(" ");
+        assert!(args.contains("-ss 1.000000 -f concat -safe 0 -i stack.ffconcat -t 3.000000"));
+        assert!(args.contains("-c copy"));
+        assert!(!args.contains("-vf") && !args.contains("-r ") && !args.contains("-b:"));
+        item.media_kind = "sequence".into();
+        assert!(validate_job(&EncodeJob { item, preset: copy }).is_err());
+    }
+
+    #[test]
     fn portable_config_migration_copies_nested_luts_and_rewrites_references() {
         let root = std::env::temp_dir().join(format!("vsc-portable-migrate-{}", Uuid::new_v4()));
         let exe_dir = root.join("app");
@@ -5602,6 +5988,8 @@ mod tests {
 
         let mut prores = preset_with_defaults("prores", "ProRes", "prores", "_prores");
         prores.chroma = "422".into();
+        assert_eq!(output_extension(&item, &prores), "mp4");
+        prores.output_container = "mov".into();
         let output = build_output_path(&item, &prores);
         let prores_args = build_ffmpeg_args(&item, &prores, &output).join(" ");
         assert!(output.ends_with("input_prores.mov"));
@@ -6730,6 +7118,7 @@ mod tests {
         );
 
         let mut prores = preset_with_defaults("prores", "ProRes 422", "prores", "_prores");
+        prores.output_container = "mov".into();
         prores.output_mode = "single_folder".into();
         prores.output_dir = root.join("prores").to_string_lossy().to_string();
         prores.chroma = "422".into();
