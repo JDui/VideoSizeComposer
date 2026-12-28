@@ -516,7 +516,7 @@ pub(super) fn detect_until(
             || is_insv(path)
             || item.edits.is_some()
             || item.export_alpha_mask
-            || !item.external_audio.is_empty()
+            || audio_edit::mode(&item) != AudioMode::Original
             || !path.is_file()
             || item.source.contains(['\r', '\n', '\0'])
             || !seen.insert(item.source.clone())

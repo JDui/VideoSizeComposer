@@ -515,6 +515,7 @@ pub(super) fn prepare_insv(
     stitched.is_panorama = true;
     stitched.bitrate = item.bitrate; // Source-multiplier presets use the original recording bitrate.
     stitched.external_audio = item.external_audio.clone();
+    stitched.audio_edit = item.audio_edit;
     emit(
         35,
         Some("INSV 拼接完成，开始按输出预设编码；拼接中间文件会自动清理".into()),
@@ -544,7 +545,7 @@ fn validate_stitched(source: &QueueItem, stitched: &QueueItem) -> Result<(), Str
         );
     }
     if source.audio_tracks > 0
-        && source.external_audio.trim().is_empty()
+        && matches!(audio_edit::mode(source), AudioMode::Original | AudioMode::Mix)
         && stitched.audio_tracks == 0
     {
         return Err("SDK 输出丢失原片音轨，未继续编码".into());

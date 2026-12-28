@@ -155,7 +155,12 @@ pub(super) fn sample(
 }
 
 fn trial_options(item: &QueueItem, preset: &Preset, encoder: &str) -> Result<Vec<String>, String> {
-    let original = build_ffmpeg_args_with_sequence(item, preset, Path::new("-"), None);
+    let mut original = build_ffmpeg_args_with_sequence(item, preset, Path::new("-"), None);
+    if audio_edit::mode(item) == AudioMode::Mute {
+        // The explicit video-only map already excludes audio. The flag has
+        // no value and would otherwise shift every subsequent option pair.
+        original.retain(|arg| arg != "-an");
+    }
     let input = original.iter().position(|s| s == "-i").ok_or(STATS_ERROR)?;
     // The ordinary video path has one input and paired output options.
     // Discard muxer-only flags, retaining maps, filters, CRF/CQ, pixel

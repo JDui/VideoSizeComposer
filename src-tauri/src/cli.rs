@@ -31,7 +31,10 @@ Example plans
 Example JSON requests for --json
   {"inputs":["A.mp4"],"sample":true,"settings":{"bitrateMode":"crf","crf":23}}
   {"inputs":["A.mp4","B.mp4"],"merge":true,"settings":{"codec":"copy","outputMode":"single_folder","outputDir":"out"},"edits":{"trimStart":1,"trimEnd":0}}
-Additional fields: preset (ID), sequenceFps, externalAudio, exportAlphaMask,
+Audio: use externalAudio with audioEdit.mode "replace" or "mix", or "mute" without it.
+  {"inputs":["A.mp4"],"settings":{"codec":"copy"},"externalAudio":"sound.wav","audioEdit":{"mode":"mix","sourceVolume":80,"externalVolume":40}}
+Gain percentages range from 0 to 200. The default is 100 for both inputs.
+Additional fields: preset (ID), sequenceFps, externalAudio, audioEdit, exportAlphaMask,
 sourceColorOverride, audioVisual. "settings" overrides fields from "vsc presets".
 All inputs in a request share settings and edits. Use separate requests for different edits.
 Each plan job returns estimatedBytes, estimateMethod (standard, crf_fast or crf_sample)
@@ -52,6 +55,7 @@ struct Request {
     settings: Map<String, Value>,
     edits: Map<String, Value>,
     external_audio: Option<String>,
+    audio_edit: Option<audio_edit::AudioEdit>,
     export_alpha_mask: bool,
     source_color_override: Option<String>,
     audio_visual: Option<String>,
@@ -98,6 +102,7 @@ fn execute(command: &str, args: &[String]) -> Result<Value, String> {
             || !request.settings.is_empty()
             || !request.edits.is_empty()
             || request.external_audio.is_some()
+            || request.audio_edit.is_some()
             || request.export_alpha_mask
             || request.source_color_override.is_some()
             || request.audio_visual.is_some()
@@ -389,6 +394,7 @@ impl Request {
             .map(|mut item| {
                 item.edits = edits.clone();
                 item.external_audio = audio.clone();
+                item.audio_edit = self.audio_edit;
                 item.export_alpha_mask = self.export_alpha_mask;
                 item.source_color_override = color.into();
                 item.audio_visual = visual.into();

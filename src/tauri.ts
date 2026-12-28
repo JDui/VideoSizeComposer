@@ -151,11 +151,11 @@ export async function pickSequenceFrame(): Promise<string[]> {
   return Array.isArray(result) ? result : [result];
 }
 
-/** Pick one or more external audio files for a silent video/sequence item. */
-export async function pickAudioFiles(): Promise<string[]> {
+/** Import audio files or pick a single soundtrack for a queue item. */
+export async function pickAudioFiles(multiple = true): Promise<string[]> {
   if (!isTauriRuntime) return [];
   const result = await open({
-    multiple: true,
+    multiple,
     directory: false,
     filters: [{ name: "音频文件", extensions: ["wav", "mp3", "flac", "aac", "m4a", "ogg", "opus", "wma", "aif", "aiff", "ac3", "eac3"] }]
   });

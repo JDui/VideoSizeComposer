@@ -113,6 +113,12 @@ export interface MediaSegment {
   trimEnd: number;
 }
 
+export interface AudioEdit {
+  mode: "original" | "replace" | "mute" | "mix";
+  sourceVolume: number;
+  externalVolume: number;
+}
+
 export interface QueueItem {
   id: string;
   source: string;
@@ -174,6 +180,7 @@ export interface QueueItem {
   alphaOutput: string;
   /** Optional external audio file used as the output soundtrack. */
   externalAudio: string;
+  audioEdit?: AudioEdit;
   /** Visual generated for audio-only media when producing video. */
   audioVisual: "timecode" | "black" | "white";
   edits?: MediaEdits;

@@ -29,7 +29,7 @@ export function compressionSummary(preset: Preset): string {
 }
 
 export function presetSummary(preset: Preset) {
-  if (preset.codec === "copy") return "无损编辑 · 保留源封装与音视频流";
+  if (preset.codec === "copy") return "无损编辑 · 保留源封装，直接复制视频流";
   if (preset.outputContainer === "mp3") return "MP3 · 320 kbps · 仅音频";
   if (preset.outputContainer === "m4a") return "M4A · AAC 320 kbps · 仅音频";
   if (preset.outputContainer === "wav") return `WAV · ${preset.wavEncoding === "float32" ? "32-bit Float" : preset.wavEncoding === "pcm24" ? "24-bit PCM" : "16-bit PCM"} · 仅音频`;
@@ -93,7 +93,7 @@ export function OutputSettings({ preset, platform, onChange, onChooseLut, onChoo
             <option value="source">跟随源文件</option>{["mp4", "mov", "avi", "mkv", "webm", "m4v"].map((value) => <option key={value} value={value}>{value.toUpperCase()}</option>)}<option value="m4a">M4A（仅音频）</option><option value="wav">WAV（仅音频）</option><option value="mp3">MP3（仅音频 · 320 kbps）</option>
           </select></Field>
         </div>
-          {lossless ? <small className="field-note">直接复制音视频流，支持合并和截取。入点可能提前到上一关键帧，精确剪切请选转码。</small>
+          {lossless ? <small className="field-note">直接复制视频流，支持合并、截取和单独编辑音频。入点可能提前到上一关键帧，精确剪切请选转码。</small>
             : preset.outputContainer === "recommended" ? <small className="field-note">{preset.codec === "prores" ? "ProRes 跟随源封装。若封装不兼容，请选择 MOV。" : "H.265、H.264 和 AV1 输出 MP4，其他编码跟随源文件。"}</small>
             : preset.outputContainer === "source" ? <small className="field-note">INSV、序列帧和音频转视频使用 MP4，ProRes 使用 MOV。</small>
             : audioOnly && <small className="field-note">{preset.outputContainer === "mp3" ? "使用 MP3 编码，以 320 kbps 导出音频。源文件需包含音轨，或为任务附加外接音频。" : "仅导出音频，不包含视频画面。"}</small>}

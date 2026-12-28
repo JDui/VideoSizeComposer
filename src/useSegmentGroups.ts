@@ -6,7 +6,7 @@ import "./segment-groups.css";
 
 function eligible(item: QueueItem) {
   return item.mediaKind === "video" && !/\.insv$/i.test(item.source) && item.duration > 0
-    && !item.edits && !item.externalAudio && !item.exportAlphaMask;
+    && !item.edits && !item.audioEdit && !item.externalAudio && !item.exportAlphaMask;
 }
 
 function settingsKey(item: QueueItem) {
@@ -30,7 +30,7 @@ function expand(item: QueueItem): QueueItem[] {
   }));
 }
 
-type GroupEdit = Pick<QueueItem, "edits" | "externalAudio" | "exportAlphaMask"> & { segments: MediaSegment[] };
+type GroupEdit = Pick<QueueItem, "edits" | "audioEdit" | "externalAudio" | "exportAlphaMask"> & { segments: MediaSegment[] };
 
 function stack(members: QueueItem[], segments: MediaSegment[], saved?: GroupEdit): QueueItem {
   return {
@@ -183,9 +183,9 @@ export function useSegmentGroups(
       for (const item of queue) {
         if (!item.members?.length || !item.segments?.length) continue;
         const ids = JSON.stringify(item.members.map((member) => member.id));
-        if (item.edits || item.externalAudio || item.exportAlphaMask) {
-          const { edits, externalAudio, exportAlphaMask, segments } = item;
-          saved.set(ids, { edits, externalAudio, exportAlphaMask, segments });
+        if (item.edits || item.audioEdit || item.externalAudio || item.exportAlphaMask) {
+          const { edits, audioEdit, externalAudio, exportAlphaMask, segments } = item;
+          saved.set(ids, { edits, audioEdit, externalAudio, exportAlphaMask, segments });
           edited = true;
         } else saved.delete(ids);
       }

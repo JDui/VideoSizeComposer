@@ -22,6 +22,8 @@ use walkdir::WalkDir;
 
 mod insta360;
 use insta360::{is_insv, PanoramaPreferences};
+mod audio_edit;
+use audio_edit::Mode as AudioMode;
 mod media_edit;
 use media_edit::MediaEdits;
 mod media_import;
@@ -301,6 +303,8 @@ struct QueueItem {
     alpha_output: String,
     #[serde(default)]
     external_audio: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_edit: Option<audio_edit::AudioEdit>,
     #[serde(default = "default_audio_visual")]
     audio_visual: String,
     #[serde(default)]
@@ -366,6 +370,7 @@ impl Default for QueueItem {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             edits: None,
         }
@@ -1503,12 +1508,13 @@ fn validate_job(job: &EncodeJob) -> Result<(), String> {
     let job = &effective_job;
     media_edit::validate(&job.item, &job.preset)?;
     validate_preset(&job.preset)?;
+    audio_edit::validate(&job.item, &job.preset)?;
     if job.preset.codec == "copy" {
         if !matches!(job.item.media_kind.as_str(), "video" | "audio") || is_insv(Path::new(&job.item.source)) {
             return Err(format!("“{}”需要先生成音视频流。序列帧和 INSV 原片请使用转码模式", job.item.file_name));
         }
-        if !job.item.external_audio.trim().is_empty() || job.item.export_alpha_mask {
-            return Err("无损编辑保留原音视频流。请移除外接音频和 Alpha 遮罩，或使用转码模式".into());
+        if job.item.export_alpha_mask {
+            return Err("无损编辑不能导出 Alpha 遮罩，请改用转码模式".into());
         }
         return Ok(());
     }
@@ -1516,19 +1522,8 @@ fn validate_job(job: &EncodeJob) -> Result<(), String> {
         insta360::validate_insv_job(&job.item, &job.preset)?;
     }
     let container = output_extension(&job.item, &job.preset);
-    let has_external_audio = !job.item.external_audio.trim().is_empty();
-    if has_external_audio {
-        let external = Path::new(&job.item.external_audio);
-        if !external.is_file() {
-            return Err(format!("外接音频不存在：{}", external.display()));
-        }
-        if !has_audio_stream(external) {
-            return Err(format!("外接文件没有可读音轨：{}", external.display()));
-        }
-    }
     if matches!(container.as_str(), "m4a" | "wav" | "mp3")
-        && job.item.audio_tracks == 0
-        && !has_external_audio
+        && output_audio_tracks(&job.item) == 0
     {
         return Err(format!(
             "“{}”没有音轨，不能导出为 {}",
@@ -1646,7 +1641,11 @@ fn estimated_output_bytes(item: &QueueItem, preset: &Preset) -> u64 {
     let duration = media_edit::duration(item).max(0.001);
     let fraction = (duration / item.duration.max(0.001)).min(1.0);
     if preset.codec == "copy" {
-        return (timeline::retained_bytes(item) * fraction) as u64;
+        let original = (timeline::retained_bytes(item) * fraction) as u64;
+        let extra = if matches!(audio_edit::mode(item), AudioMode::Replace | AudioMode::Mix) {
+            (duration * 320_000.0 / 8.0) as u64
+        } else { 0 };
+        return original.saturating_add(extra);
     }
     let container = output_extension(item, preset);
     if container == "wav" {
@@ -1671,7 +1670,7 @@ fn estimated_output_bytes(item: &QueueItem, preset: &Preset) -> u64 {
         let fps = estimated_output_fps(item, preset);
         let video_bits =
             (width as f64) * (height as f64) * fps * duration * PRORES_422_LT_BITS_PER_PIXEL_FRAME;
-        let audio_bits = if item.audio_tracks > 0 || !item.external_audio.trim().is_empty() {
+        let audio_bits = if output_audio_tracks(item) > 0 {
             320_000.0 * duration
         } else {
             0.0
@@ -2815,6 +2814,7 @@ fn probe_video_metadata(path: &Path, preset_id: &str) -> Result<QueueItem, Strin
         export_alpha_mask: false,
         alpha_output: String::new(),
         external_audio: String::new(),
+        audio_edit: None,
         audio_visual: default_audio_visual(),
         edits: None,
     };
@@ -3578,11 +3578,11 @@ fn build_copy_args(item: &QueueItem, output: &Path, concat: Option<&Path>, other
         }
         append_media_input(&mut args, item, list, false);
     }
+    audio_edit::add_input(&mut args, item);
     if trim.is_some_and(|edit| edit.trim_end > 0.0) {
         args.extend(["-t".into(), format!("{:.6}", media_edit::duration(item))]);
     }
     // Do not map opaque camera data tracks which many muxers cannot rewrite.
-    // Keep all audio, video, subtitle and attachment streams without filters.
     let aux = usize::from(other_tracks.is_some());
     // The concat demuxer has no container-level creation_time of its own.
     if let Some(time) = item.segments.first().and_then(|s| s.recorded_at)
@@ -3590,12 +3590,22 @@ fn build_copy_args(item: &QueueItem, output: &Path, concat: Option<&Path>, other
     {
         args.extend(["-metadata".into(), format!("creation_time={}", time.to_rfc3339())]);
     }
+    args.extend(["-map".into(), "0:v?".into()]);
+    audio_edit::map_audio(&mut args, item, aux, true, false);
     args.extend([
-        "-map".into(), "0:v?".into(), "-map".into(), format!("{aux}:a?"),
         "-map".into(), format!("{aux}:s?"), "-map".into(), "0:t?".into(),
-        "-map_metadata".into(), "0".into(), "-c".into(), "copy".into(),
-        output.to_string_lossy().into_owned(),
+        "-map_metadata".into(), "0".into(),
     ]);
+    if matches!(audio_edit::mode(item), AudioMode::Mix | AudioMode::Replace) {
+        let container = item.source.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        args.extend([
+            "-c:v".into(), "copy".into(), "-c:s".into(), "copy".into(), "-c:t".into(), "copy".into(),
+            "-c:a".into(), audio_edit::encoder(&container).into(), "-b:a".into(), "320k".into(),
+        ]);
+    } else {
+        args.extend(["-c".into(), "copy".into()]);
+    }
+    args.push(output.to_string_lossy().into_owned());
     args
 }
 
@@ -3610,7 +3620,7 @@ fn build_ffmpeg_args_with_sequence(
     }
     let effective = media_edit::effective_preset(item, preset);
     let preset = &effective;
-    if item.media_kind == "audio" || !item.external_audio.trim().is_empty() {
+    if item.media_kind == "audio" {
         return build_ffmpeg_args_with_audio(item, preset, output, sequence_list);
     }
     let encoder = video_encoder(item, preset);
@@ -3623,48 +3633,25 @@ fn build_ffmpeg_args_with_sequence(
         "-nostats".into(),
     ];
     append_media_input(&mut args, item, sequence_list, true);
-
+    audio_edit::add_input(&mut args, item);
     media_edit::append_trim(&mut args, item);
-    if matches!(output_extension(item, preset).as_str(), "m4a" | "wav" | "mp3") {
-        if output_extension(item, preset) == "mp3" {
-            args.extend(["-ar".into(), "48000".into()]);
-        }
-        args.extend([
-            "-map".into(),
-            "0:a:0?".into(),
-            "-vn".into(),
-            "-c:a".into(),
-            if output_extension(item, preset) == "wav" {
-                wav_audio_codec(preset).into()
-            } else if output_extension(item, preset) == "mp3" {
-                "libmp3lame".into()
-            } else {
-                "aac".into()
-            },
-            if output_extension(item, preset) == "wav" {
-                String::new()
-            } else {
-                "-b:a".into()
-            },
-            if output_extension(item, preset) == "wav" {
-                String::new()
-            } else {
-                "320k".into()
-            },
-            output.to_string_lossy().to_string(),
-        ]);
-        args.retain(|arg| !arg.is_empty());
+    let container = output_extension(item, preset);
+    if matches!(container.as_str(), "m4a" | "wav" | "mp3") {
+        audio_edit::map_audio(&mut args, item, 0, false, true);
+        args.extend(["-vn".into(), "-c:a".into()]);
+        args.push(match container.as_str() {
+            "wav" => wav_audio_codec(preset),
+            "mp3" => "libmp3lame",
+            _ => "aac",
+        }.into());
+        if container != "wav" { args.extend(["-b:a".into(), "320k".into()]); }
+        if container == "mp3" { args.extend(["-ar".into(), "48000".into()]); }
+        args.push(output.to_string_lossy().into_owned());
         return args;
     }
-
-    args.extend([
-        "-map".into(),
-        "0:v:0".into(),
-        "-map".into(),
-        "0:a?".into(),
-        "-map_metadata".into(),
-        "0".into(),
-    ]);
+    args.extend(["-map".into(), "0:v:0".into()]);
+    audio_edit::map_audio(&mut args, item, 0, false, false);
+    args.extend(["-map_metadata".into(), "0".into()]);
 
     if dolby_vision_copy {
         args.extend(["-c:v".into(), "copy".into(), "-tag:v".into(), "hvc1".into()]);
@@ -3708,17 +3695,12 @@ fn build_ffmpeg_args_with_sequence(
     if media_edit::has_geometry(item) && item.is_panorama {
         args.extend(["-map_metadata:s:v:0".into(), "-1".into(), "-metadata:s:v:0".into(), "projection=".into(), "-metadata:s:v:0".into(), "stereo_mode=".into()]);
     }
-    let audio_codec = if output_extension(item, preset) == "webm" {
-        "libopus"
-    } else {
-        "aac"
-    };
-    args.extend([
-        "-c:a".into(),
-        audio_codec.into(),
-        "-b:a".into(),
-        output_audio_bitrate(item, preset).to_string(),
-    ]);
+    if audio_edit::mode(item) != AudioMode::Mute {
+        args.extend([
+            "-c:a".into(), audio_edit::encoder(&container).into(),
+            "-b:a".into(), output_audio_bitrate(item, preset).to_string(),
+        ]);
+    }
     if media_edit::preserve_panorama(item, preset) {
         args.extend([
             "-metadata:s:v:0".into(),
@@ -4446,10 +4428,11 @@ fn uses_target_size(preset: &Preset) -> bool {
 }
 
 fn output_audio_tracks(item: &QueueItem) -> u32 {
-    if !item.external_audio.trim().is_empty() || item.media_kind == "audio" {
-        1
-    } else {
-        item.audio_tracks
+    match audio_edit::mode(item) {
+        AudioMode::Mute => 0,
+        AudioMode::Mix | AudioMode::Replace => 1,
+        AudioMode::Original if item.media_kind == "audio" => 1,
+        AudioMode::Original => item.audio_tracks,
     }
 }
 
@@ -5783,6 +5766,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -5938,6 +5922,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -6073,6 +6058,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -6189,6 +6175,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -6512,6 +6499,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -6589,6 +6577,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -6659,6 +6648,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };
@@ -6969,6 +6959,7 @@ mod tests {
             export_alpha_mask: false,
             alpha_output: String::new(),
             external_audio: String::new(),
+            audio_edit: None,
             audio_visual: default_audio_visual(),
             ..QueueItem::default()
         };

@@ -4,6 +4,8 @@ import packageMetadata from "../package.json";
 import appIcon from "../assets/app-icon.png";
 import { applyTheme } from "./theme";
 import { ThemeSettings } from "./ThemeSettings";
+import { AudioEditor, AudioButton, audioSummary } from "./AudioEditor";
+import { Modal } from "./Modal";
 import { useImportRows } from "./useImportRows";
 import { useCrfForecast } from "./useCrfForecast";
 import { AssociationGuides, sameOutputSettings } from "./AssociationGuides";
@@ -140,6 +142,7 @@ export default function App({ initialPreferences, preferencesError }: {
   const [presetFilter, setPresetFilter] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [mediaInfoItemId, setMediaInfoItemId] = useState("");
+  const [audioItemId, setAudioItemId] = useState("");
   const [mediaEditorItemId, setMediaEditorItemId] = useState("");
   const [presetRailCollapsed, togglePresetRail] = useToggleState("vsc.presetRailCollapsed", false);
   const [presetListOpen, togglePresetList] = useToggleState("vsc.presetListOpen", true);
@@ -244,7 +247,7 @@ export default function App({ initialPreferences, preferencesError }: {
   const selectedPending = selectedCount > selectedItems.length;
   const isEncoding = encodingIds.length > 0;
   const merge = useSegmentGroups(queue, setQueue,
-    isImporting || isEncoding || !!mediaEditorItemId || !!mediaInfoItemId,
+    isImporting || isEncoding || !!audioItemId || !!mediaEditorItemId || !!mediaInfoItemId,
     setNotice, setLastError);
   const mixedPresets = selectedItems.some((item) => !sameOutputSettings(presetForItem(item, presets, activePreset), activePreset));
   // Equal settings can come from unrelated presets. An overwrite must have a
@@ -777,7 +780,7 @@ export default function App({ initialPreferences, preferencesError }: {
     const clientX = keyboardClick ? anchor.right : event.clientX;
     const clientY = keyboardClick ? anchor.bottom : event.clientY;
     const width = 208;
-    const height = kind === "preset" ? 304 : 184;
+    const height = kind === "preset" ? 304 : 212;
     setContextMenu({
       kind,
       id,
@@ -873,18 +876,22 @@ export default function App({ initialPreferences, preferencesError }: {
     }
   }
 
-  async function chooseExternalAudio(itemId: string) {
-    const paths = await pickAudioFiles();
-    const audio = paths[0];
-    if (!audio) return;
-    setQueue((items) => items.map((item) => item.id === itemId
-      ? { ...item, externalAudio: audio, status: item.status.includes("编码") ? item.status : "就绪", progress: 0 }
-      : item));
-    setNotice("已添加外接音频");
+  function openAudioEditor(item: QueueItem) {
+    if (isItemEncoding(item)) return;
+    setContextMenu(undefined);
+    setDetailsOpen(false);
+    setAudioItemId(item.id);
   }
 
-  function clearExternalAudio(itemId: string) {
-    setQueue((items) => items.map((item) => item.id === itemId ? { ...item, externalAudio: "" } : item));
+  function applyAudio(itemId: string, changes: Pick<QueueItem, "audioEdit" | "externalAudio">) {
+    setQueue(items => items.map(item => {
+      if (item.id !== itemId || isItemEncoding(item)) return item;
+      const preset = presetForItem(item, presets, activePreset);
+      const next = { ...item, ...changes, status: "就绪", progress: 0, alphaOutput: "" };
+      return { ...next, output: preset ? previewOutput(next, preset) : "" };
+    }));
+    setAudioItemId("");
+    setNotice("音频设置已应用");
   }
 
   function toggleAlphaMask(itemId: string, enabled: boolean) {
@@ -964,6 +971,7 @@ export default function App({ initialPreferences, preferencesError }: {
     if (preferences.confirmBeforeClear && !window.confirm("清空当前媒体列表？")) return;
     thumbnailGeneration.current++;
     setQueue([]);
+    setAudioItemId("");
     setMediaInfoItemId("");
     setMediaEditorItemId("");
   }
@@ -1327,7 +1335,7 @@ export default function App({ initialPreferences, preferencesError }: {
                     data-source={item.source}
                     data-item-id={item.id}
                     tabIndex={0}
-                    title={lossless ? "双击或按 Enter 截取片段，保留原音视频流" : isPanoramaMedia(item) ? "全景禁止裁切；双击编辑片段与 LUT，也可按 Enter 打开" : "双击编辑画幅、裁切、片段与 LUT；也可按 Enter 打开"}
+                    title={lossless ? "双击或按 Enter 截取片段，视频流直接复制" : isPanoramaMedia(item) ? "全景禁止裁切；双击编辑片段与 LUT，也可按 Enter 打开" : "双击编辑画幅、裁切、片段与 LUT；也可按 Enter 打开"}
                     onClick={(event) => handleRowClick(event, item.source, item.selected)}
                     onDoubleClick={(event) => {
                       if ((event.target as HTMLElement).closest("button, input, select, label, a")) return;
@@ -1342,8 +1350,8 @@ export default function App({ initialPreferences, preferencesError }: {
                     onContextMenu={(event) => openContextMenu("media", item.id, event)}
                   >
                     {checkbox}
-                    <div className="media-identity">{item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 媒体缩略图`} draggable={false} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={19} /> : item.mediaKind === "audio" ? <Zap size={19} /> : <Film size={19} />}</span>}<span className="media-copy"><strong title={item.fileName}>{item.fileName}</strong><small>{item.segments?.length ? <button className="stack-count" title="查看合并顺序和接缝" onClick={(event) => { event.stopPropagation(); openMediaInfo(item); }}>{item.segments.length} 段合并</button> : null}{item.mediaKind === "sequence" ? `${item.sequenceFrameCount} 帧 · ${formatDuration(item.duration)}` : item.mediaKind === "audio" ? `音频 · ${formatDuration(item.duration)}` : formatDuration(item.duration)}</small>{presetName && <span className="media-preset" title={`使用预设：${presetName}`}>预设：{presetName}</span>}<button className="path-link source-path" title={item.source} onClick={(event) => { event.stopPropagation(); revealItemPath(item.source); }}>{shortPath(item.source)}</button>{item.mediaKind === "sequence" && <button className="sequence-settings-button" onClick={(event) => { event.stopPropagation(); setSequenceDraft({ ...item }); }}><SlidersHorizontal size={12} />序列设置</button>}{!lossless && item.mediaKind === "audio" && <label className="row-inline-control" title="音频素材输出视频时使用的画面模式" onClick={(event) => event.stopPropagation()}><span>画面</span><select value={item.audioVisual} onChange={(event) => updateAudioVisual(item.id, event.target.value as QueueItem["audioVisual"])}><option value="timecode">时间码</option><option value="black">纯黑</option><option value="white">纯白</option></select></label>}{!lossless && item.mediaKind !== "audio" && item.audioTracks === 0 && <button className="audio-attach-control" title={item.externalAudio || "添加外接音频"} onClick={(event) => { event.stopPropagation(); chooseExternalAudio(item.id); }}>{item.externalAudio ? `已添加音频 · ${shortPath(item.externalAudio)}` : "无音轨 · 添加音频"}</button>}{!lossless && item.externalAudio && item.mediaKind !== "audio" && <button className="audio-clear-control" aria-label="清除外接音频" title="清除外接音频" onClick={(event) => { event.stopPropagation(); clearExternalAudio(item.id); }}><X size={11} /></button>}</span></div>
-                    <div className="source-spec"><span>{item.width}×{item.height} · {item.fps}{item.mediaKind === "sequence" && item.sequencePixelAspect !== 1 ? ` · 像素 ${item.sequencePixelAspect.toFixed(2)}x` : ""}</span><span>{item.codec} · {item.mediaKind === "audio" ? "纯音频" : `${item.bitDepth || 8}-bit · 4:2:${item.chroma.slice(-1)}`} · {formatBytes(item.sizeBytes)}</span><span className="media-badges">{item.hasAlpha && <em>Alpha</em>}{!lossless && item.exportAlphaMask && <em>Alpha 遮罩已启用</em>}{item.mediaKind === "audio" && <em>音频素材</em>}{item.mediaKind === "sequence" && <em>序列帧</em>}{item.hdrMode !== "sdr" && <em>{hdrLabel(item.hdrMode)}</em>}{isSuspectHdr(item) && <em className="suspect" title="源没有写色彩元数据，但宽色域 + 10-bit 提示它可能是 HLG / HDR。打开源信息确认后再按 HDR 编码。">HDR（未标注）</em>}{item.panoramaTagged && <em>自动识别</em>}{item.audioTracks > 1 && <em>{item.audioTracks} 音轨</em>}{item.subtitleTracks > 0 && <em>{item.subtitleTracks} 字幕</em>}{item.mediaKind !== "audio" && <button className={`panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={lossless || /\.insv$/i.test(item.source)} title={lossless ? "无损编辑保留源画面" : /\.insv$/i.test(item.source) ? "INSV 原片必须先进行全景拼接" : "点击切换全景状态"} onClick={(event) => { event.stopPropagation(); togglePanorama(item.id); }}>{item.isPanorama ? "全景视频" : "非全景视频"}</button>}</span>{!lossless && item.hasAlpha && item.mediaKind !== "audio" && <label className="alpha-mask-control" title="从源 Alpha 通道生成独立黑白视频" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={item.exportAlphaMask} onChange={(event) => toggleAlphaMask(item.id, event.target.checked)} /><span>单独导出 Alpha 遮罩</span></label>}</div>
+                    <div className="media-identity">{item.thumbnail ? <img src={item.thumbnail} alt={`${item.fileName} 媒体缩略图`} draggable={false} /> : <span className="video-thumb-fallback">{item.mediaKind === "sequence" ? <Images size={19} /> : item.mediaKind === "audio" ? <Zap size={19} /> : <Film size={19} />}</span>}<span className="media-copy"><strong title={item.fileName}>{item.fileName}</strong><small>{item.segments?.length ? <button className="stack-count" title="查看合并顺序和接缝" onClick={(event) => { event.stopPropagation(); openMediaInfo(item); }}>{item.segments.length} 段合并</button> : null}{item.mediaKind === "sequence" ? `${item.sequenceFrameCount} 帧 · ${formatDuration(item.duration)}` : item.mediaKind === "audio" ? `音频 · ${formatDuration(item.duration)}` : formatDuration(item.duration)}</small>{presetName && <span className="media-preset" title={`使用预设：${presetName}`}>预设：{presetName}</span>}<button className="path-link source-path" title={item.source} onClick={(event) => { event.stopPropagation(); revealItemPath(item.source); }}>{shortPath(item.source)}</button>{item.mediaKind === "sequence" && <button className="sequence-settings-button" onClick={(event) => { event.stopPropagation(); setSequenceDraft({ ...item }); }}><SlidersHorizontal size={12} />序列设置</button>}{!lossless && item.mediaKind === "audio" && <label className="row-inline-control" title="音频素材输出视频时使用的画面模式" onClick={(event) => event.stopPropagation()}><span>画面</span><select value={item.audioVisual} onChange={(event) => updateAudioVisual(item.id, event.target.value as QueueItem["audioVisual"])}><option value="timecode">时间码</option><option value="black">纯黑</option><option value="white">纯白</option></select></label>}</span></div>
+                    <div className="source-spec"><span>{item.width}×{item.height} · {item.fps}{item.mediaKind === "sequence" && item.sequencePixelAspect !== 1 ? ` · 像素 ${item.sequencePixelAspect.toFixed(2)}x` : ""}</span><span>{item.codec} · {item.mediaKind === "audio" ? "纯音频" : `${item.bitDepth || 8}-bit · 4:2:${item.chroma.slice(-1)}`} · {formatBytes(item.sizeBytes)}</span><span className="media-badges">{item.mediaKind !== "audio" && <AudioButton item={item} disabled={isItemEncoding(item)} onOpen={() => openAudioEditor(item)} />}{item.hasAlpha && <em>Alpha</em>}{!lossless && item.exportAlphaMask && <em>Alpha 遮罩已启用</em>}{item.mediaKind === "audio" && <em>音频素材</em>}{item.mediaKind === "sequence" && <em>序列帧</em>}{item.hdrMode !== "sdr" && <em>{hdrLabel(item.hdrMode)}</em>}{isSuspectHdr(item) && <em className="suspect" title="源没有写色彩元数据，但宽色域 + 10-bit 提示它可能是 HLG / HDR。打开源信息确认后再按 HDR 编码。">HDR（未标注）</em>}{item.panoramaTagged && <em>自动识别</em>}{item.audioTracks > 1 && <em>{item.audioTracks} 音轨</em>}{item.subtitleTracks > 0 && <em>{item.subtitleTracks} 字幕</em>}{item.mediaKind !== "audio" && <button className={`panorama-toggle ${item.isPanorama ? "is-on" : ""}`} disabled={lossless || /\.insv$/i.test(item.source)} title={lossless ? "无损编辑保留源画面" : /\.insv$/i.test(item.source) ? "INSV 原片必须先进行全景拼接" : "点击切换全景状态"} onClick={(event) => { event.stopPropagation(); togglePanorama(item.id); }}>{item.isPanorama ? "全景视频" : "非全景视频"}</button>}</span>{!lossless && item.hasAlpha && item.mediaKind !== "audio" && <label className="alpha-mask-control" title="从源 Alpha 通道生成独立黑白视频" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={item.exportAlphaMask} onChange={(event) => toggleAlphaMask(item.id, event.target.checked)} /><span>单独导出 Alpha 遮罩</span></label>}</div>
                     <div className="output-spec" title={estimateHint}>
                       <strong>{itemPreset && compressionError(itemPreset) ? "检查压缩设置" : forecast?.bytes === null && !forecast.pending ? "暂无法估算" : formatEstimatedBytes(predicted, !!forecast)}</strong>
                       <span>{itemPreset ? outputFormatLabel(itemPreset) : "未选择预设"}</span><span>{targetResolution(item, itemPreset)}</span>
@@ -1475,6 +1483,7 @@ export default function App({ initialPreferences, preferencesError }: {
             const disabled = isItemEncoding(item);
             return <>
               <button role="menuitem" disabled={disabled} onClick={() => openMediaEditor(item)}>编辑素材</button>
+              {item.mediaKind !== "audio" && <button role="menuitem" disabled={disabled} onClick={() => openAudioEditor(item)}>音频设置</button>}
               <button role="menuitem" onClick={() => openMediaInfo(item)}>查看源信息</button>
               <button role="menuitem" disabled={disabled} onClick={() => resetQueueItem(item)}>重置状态</button>
               <button role="menuitem" className="danger" disabled={disabled} onClick={() => deleteQueueItem(item)}>删除</button>
@@ -1521,7 +1530,7 @@ export default function App({ initialPreferences, preferencesError }: {
           <div><span>3</span><p><strong>管理我的预设</strong><small>拖动预设调整顺序或移入其他分组。也可以按 Alt + ↑/↓ 排序，同时按住 Shift 跨组移动。</small></p></div>
           <div><span>4</span><p><strong>合并连续分段</strong><small>打开列表底部的合并开关，选择状态和输出设置相同的连续原片会堆叠。点击段数查看顺序，关闭开关可拆分。</small></p></div>
           <div><span>5</span><p><strong>定位和截取</strong><small>双击素材进入编辑器。双击当前时间码输入跳转位置。可切换时间或帧数，首帧为 0，出点帧不计入片段。</small></p></div>
-          <div><span>6</span><p><strong>无损编辑与导出</strong><small>选择“无损编辑”直接复制音视频流，实际入点受关键帧影响。导出时检查空间，重名自动编号。</small></p></div>
+          <div><span>6</span><p><strong>无损编辑与音频</strong><small>无损编辑直接复制视频流，实际入点受关键帧影响。点击素材行的“音频设置”可替换音频、移除原声或调节混音音量。</small></p></div>
         </div>
         <div className="help-note"><ShieldCheck size={17} /><span>选择“原视频参数”时，会针对队列中的每个视频分别继承其色深和色度采样。</span></div>
       </Modal>}
@@ -1542,6 +1551,12 @@ export default function App({ initialPreferences, preferencesError }: {
         <div className="modal-section"><h3>分辨率</h3><div className="dimension-grid modal-dimensions"><Setting label="宽"><input type="number" min={2} value={sequenceDraft.width} onChange={(event) => setSequenceDraft((draft) => draft ? { ...draft, width: Number(event.target.value) } : draft)} /></Setting><span>×</span><Setting label="高"><input type="number" min={2} value={sequenceDraft.height} onChange={(event) => setSequenceDraft((draft) => draft ? { ...draft, height: Number(event.target.value) } : draft)} /></Setting></div></div>
       </Modal>}
 
+      {audioItemId && (() => {
+        const item = queue.find(entry => entry.id === audioItemId);
+        const preset = item && presetForItem(item, presets, activePreset);
+        return item && preset ? <AudioEditor key={item.id} item={item} preset={preset}
+          onApply={changes => applyAudio(item.id, changes)} onClose={() => setAudioItemId("")} /> : null;
+      })()}
       {mediaEditorItemId && (() => {
         const item = queue.find((entry) => entry.id === mediaEditorItemId);
         const preset = item ? presetForItem(item, presets, activePreset) : undefined;
@@ -1553,27 +1568,6 @@ export default function App({ initialPreferences, preferencesError }: {
       {lastError && !detailsOpen && <button className="error-banner" onClick={() => setDetailsOpen(true)}><CircleAlert size={17} />{lastError}</button>}
     </main>
   );
-}
-
-function Modal({ title, children, footer, onClose }: { title: string; children: React.ReactNode; footer: React.ReactNode; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current!;
-    dialog.showModal();
-    dialog.querySelector<HTMLElement>("[data-initial-focus]")?.focus();
-    return () => dialog.close();
-  }, []);
-  return <dialog ref={ref} className="modal-card app-dialog" aria-label={title}
-    onCancel={(event) => { event.preventDefault(); onClose(); }}
-    onClick={(event) => {
-      if (event.target !== event.currentTarget) return;
-      const rect = event.currentTarget.getBoundingClientRect();
-      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
-    }}>
-      <header><h2>{title}</h2><button className="icon-only" aria-label="关闭" onClick={onClose}><X size={18} /></button></header>
-      <div className="modal-body">{children}</div>
-      <footer>{footer}</footer>
-  </dialog>;
 }
 
 function OverwritePresetDialog({ target, draft, onClose, onConfirm }: {
@@ -1690,6 +1684,7 @@ function MediaInfoModal({ item, lossless, presetName, outputPath, onClose, onTog
       <InfoField label="当前状态" value={`${item.status} · ${item.progress}%`} />
       <InfoField label="预设" value={presetName || "未设置预设"} />
       <InfoField label="音频画面" value={!lossless && item.mediaKind === "audio" ? audioVisualLabel(item.audioVisual) : "不适用"} />
+      {item.mediaKind !== "audio" && <InfoField label="音频处理" value={audioSummary(item)} />}
       <InfoField label="外接音频" value={item.externalAudio || "未添加"} />
       <InfoField label="Alpha 遮罩" value={item.hasAlpha ? (item.exportAlphaMask ? "已启用独立导出" : "未启用") : "无 Alpha 通道"} />
     </div>
@@ -1749,7 +1744,7 @@ function intersects(a: { left: number; right: number; top: number; bottom: numbe
 }
 
 function copySource(item: QueueItem): QueueItem {
-  return { ...item, edits: item.edits && trimOnlyEdits(item.edits), externalAudio: "", exportAlphaMask: false, sourceColorOverride: "auto" };
+  return { ...item, edits: item.edits && trimOnlyEdits(item.edits), exportAlphaMask: false, sourceColorOverride: "auto" };
 }
 
 function presetForItem(item: QueueItem, presets: Preset[], fallback?: Preset) {
@@ -1778,7 +1773,11 @@ function estimateOutputBytes(item: QueueItem, preset?: Preset, crfBytes?: number
     const bytes = item.segments?.length ? item.segments.reduce((sum, part) =>
       sum + part.sizeBytes * ((part.trimEnd || part.duration) - part.trimStart) / Math.max(0.001, part.duration), 0
     ) : item.sizeBytes;
-    return bytes * durationRatio;
+    if (!item.audioEdit && !item.externalAudio) return bytes * durationRatio;
+    const videoBytes = item.bitrate > 0 && !item.segments?.length
+      ? Math.min(bytes, item.duration * item.bitrate / 8)
+      : Math.max(0, bytes - item.audioTracks * item.duration * 192_000 / 8);
+    return videoBytes * durationRatio + (item.externalAudio ? duration * 320_000 / 8 : 0);
   }
   const outputContainer = outputExtension(preset, item);
   if (outputContainer === "wav") {
@@ -1801,7 +1800,7 @@ function estimateOutputBytes(item: QueueItem, preset?: Preset, crfBytes?: number
     // The target applies to the main file; a separately encoded Alpha matte needs its own budget.
     return item.exportAlphaMask && item.hasAlpha ? mainBytes * 1.3 : mainBytes;
   }
-  const outputAudioTracks = item.externalAudio || item.mediaKind === "audio" ? 1 : Math.max(0, item.audioTracks);
+  const outputAudioTracks = item.audioEdit?.mode === "mute" ? 0 : item.externalAudio || item.mediaKind === "audio" ? 1 : Math.max(0, item.audioTracks);
   const audioBitrate = outputAudioTracks * 320_000;
   if (preset.bitrateMode === "source_multiplier" && item.sizeBytes > 0) {
     const videoShare = item.sizeBytes * durationRatio * preset.bitrateMultiplier;

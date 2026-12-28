@@ -26,7 +26,24 @@ description: 用本机 VideoSize Composer 的 vsc CLI 探测媒体、估算输�
 
 - `--merge` 只合并识别为连续的同目录原片。核对 `items[].segments` 或 `jobs[].item.segments` 的顺序和去重范围。未匹配的文件各自形成任务。若用户只要一条视频而计划仍有多项，查明缺段或格式差异，不能把多条输出当作合并完成。
 - 时间以秒为单位。先合并再截取，`--end` 是绝对出点，0 表示片尾。每个独立任务都使用同一组时间参数。需要分别编辑时拆成多次请求。
-- `copy` 保留源封装，直接复制原音视频流。入点受关键帧影响，不承诺保留相机私有数据轨。不能处理未拼接 INSV、序列帧、外接音频、Alpha 遮罩、缩放、裁切、调色或精确逐帧剪切。若无损接缝无法安全分割，告知用户限制，保留其对画质的选择。
+- `copy` 保留源封装，直接复制视频流。未编辑音频时也复制原音轨。入点受关键帧影响，不承诺保留相机私有数据轨。不能处理未拼接 INSV、序列帧、Alpha 遮罩、缩放、裁切、调色或精确逐帧剪切。若无损接缝无法安全分割，告知用户限制，保留其对画质的选择。
+
+## 视频音轨
+
+在 JSON 顶层传入 `audioEdit`，先用 `plan` 确认输出路径和设置。使用 `settings.codec = "copy"` 时视频流直接复制，替换或混音只重新编码音频。
+
+- `original` 保留原声，`mute` 移除所有音轨。这两种模式不传 `externalAudio`。
+- `replace` 以 `externalAudio` 的第一条音轨替换原声，或为无声视频添加声音。不足补静音。
+- `mix` 取原声和外接文件的第一条音轨混成一条。原声必须存在，两路音量为 0–200 的整数百分比，默认均为 100。外接音频从截取后的片段起点播放，结束后继续保留原声，超长部分截断。
+
+```json
+{
+  "inputs": ["D:/DCIM/clip.mp4"],
+  "settings": { "codec": "copy" },
+  "externalAudio": "D:/Audio/recording.wav",
+  "audioEdit": { "mode": "mix", "sourceVolume": 80, "externalVolume": 40 }
+}
+```
 
 ## 转码与 JSON
 
@@ -48,6 +65,6 @@ description: 用本机 VideoSize Composer 的 vsc CLI 探测媒体、估算输�
 }
 ```
 
-- 顶层可设 `preset`、`merge`、`sequenceFps`、`externalAudio`、`exportAlphaMask`、`sourceColorOverride`、`audioVisual`。路径优先用绝对路径，尤其是 LUT。
+- 顶层可设 `preset`、`merge`、`sequenceFps`、`externalAudio`、`audioEdit`、`exportAlphaMask`、`sourceColorOverride`、`audioVisual`。路径优先用绝对路径，尤其是 LUT。
 - `settings` 按 `vsc presets` 中的字段覆盖预设。`bitrateMode` 还支持 `crf` 配 `crf`（5–50，越小越清晰）、`source_multiplier` 配 `bitrateMultiplier`（0.3 表示 30%）和 `target_mbps` 配 `targetBitrateMbps`。目标体积按十进制 MB 计，Alpha 文件另计。
 - `edits.crop` 使用偶数像素的 `x, y, width, height`，画幅用 `canvasWidth, canvasHeight, fit`（`contain` 或 `cover`）。全景须保留完整画面。INSV 转视频依赖官方 SDK。未明确要求时保持源色彩，避免根据疑似 HDR 标记强制转换。

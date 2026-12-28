@@ -18,7 +18,7 @@ function crfKey({ item, preset }: EncodeJob) {
   return outputKey(preset) + JSON.stringify([
     item.id, item.source, item.sizeBytes, item.duration, item.bitrate, item.width, item.height,
     item.fps, item.sequenceFps, item.sequencePixelAspect, item.edits, item.segments, item.audioVisual,
-    item.audioTracks, item.externalAudio, item.exportAlphaMask, item.isPanorama, item.sourceColorOverride
+    item.audioTracks, item.audioEdit, item.externalAudio, item.exportAlphaMask, item.isPanorama, item.sourceColorOverride
   ]);
 }
 
